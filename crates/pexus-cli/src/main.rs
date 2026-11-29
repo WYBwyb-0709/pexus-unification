@@ -17,8 +17,33 @@ struct Cli {
     /// 运行时数据目录
     #[arg(long, default_value = "./.pexus")]
     home: PathBuf,
+    /// Agent 友好输出：所有信息型命令输出稳定 JSON 信封（{ok,data}），便于程序解析。
+    /// 基于调研「CLI for Agents: provide --output json on all commands」。
+    #[arg(long = "output-json", visible_alias = "json", global = true)]
+    output_json: bool,
     #[command(subcommand)]
     command: Commands,
+}
+
+/// 统一 JSON 输出信封：agent 可稳定解析，成功/失败结构一致。
+fn json_envelope(ok: bool, data: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"ok": ok, "data": data})
+}
+
+/// 信息型命令输出：json 模式输出紧凑信封；否则保持人类可读文本（默认 pretty JSON）。
+fn emit_info(
+    json_mode: bool,
+    data: &serde_json::Value,
+    human: impl FnOnce(&serde_json::Value) -> String,
+) {
+    if json_mode {
+        println!(
+            "{}",
+            serde_json::to_string(&json_envelope(true, data.clone())).unwrap()
+        );
+    } else {
+        println!("{}", human(data));
+    }
 }
 
 #[derive(Subcommand)]
@@ -272,6 +297,7 @@ fn run() -> pexus_types::Result<()> {
     let key_provider: pexus_keyring::SharedKeyProvider =
         Arc::new(pexus_keyring::LayeredKeyProvider::new());
     let rt = PexusRuntime::new_production(config, key_provider)?;
+    let output_json = cli.output_json;
 
     match cli.command {
         Commands::Tray => {
@@ -303,18 +329,17 @@ fn run() -> pexus_types::Result<()> {
                 .map_err(|e| pexus_types::PexusError::External(format!("原生渲染失败: {e}")))?;
         }
         Commands::Status => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "instance": rt.config.instance_id,
-                    "mode": rt.core.mode("cli").as_str(),
-                    "sessions": rt.sessions(),
-                    "tools": rt.core.catalog.visible_tools("cli", Mode::Standard).len(),
-                    "plugins": rt.plugin.list().len(),
-                    "halted": rt.is_halted(),
-                }))
-                .unwrap()
-            );
+            let data = serde_json::json!({
+                "instance": rt.config.instance_id,
+                "mode": rt.core.mode("cli").as_str(),
+                "sessions": rt.sessions(),
+                "tools": rt.core.catalog.visible_tools("cli", Mode::Standard).len(),
+                "plugins": rt.plugin.list().len(),
+                "halted": rt.is_halted(),
+            });
+            emit_info(output_json, &data, |d| {
+                serde_json::to_string_pretty(d).unwrap()
+            });
         }
         Commands::Call {
             name,
@@ -661,21 +686,20 @@ fn run() -> pexus_types::Result<()> {
         Commands::Mesh { action } => {
             match action {
                 MeshAction::Identity => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&serde_json::json!({
-                            "npub": rt.mesh.npub(),
-                            "public_hex": rt.mesh.identity().public_hex(),
-                            "relays": rt.mesh.relay_urls(),
-                        }))
-                        .unwrap()
-                    );
+                    let data = serde_json::json!({
+                        "npub": rt.mesh.npub(),
+                        "public_hex": rt.mesh.identity().public_hex(),
+                        "relays": rt.mesh.relay_urls(),
+                    });
+                    emit_info(output_json, &data, |d| {
+                        serde_json::to_string_pretty(d).unwrap()
+                    });
                 }
                 MeshAction::Status => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&rt.mesh.status()).unwrap()
-                    );
+                    let data = rt.mesh.status();
+                    emit_info(output_json, &data, |d| {
+                        serde_json::to_string_pretty(d).unwrap()
+                    });
                 }
                 MeshAction::Conversations => {
                     println!(
@@ -754,4 +778,24 @@ fn run() -> pexus_types::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [v0.4.0] Agent 友好输出：JSON 信封结构稳定，便于程序解析。
+    #[test]
+    fn json_envelope_is_stable() {
+        let ok = json_envelope(true, serde_json::json!({"tools": 15}));
+        assert_eq!(ok["ok"], true);
+        assert_eq!(ok["data"]["tools"], 15);
+        let err = json_envelope(false, serde_json::json!({"message": "bad"}));
+        assert_eq!(err["ok"], false);
+        assert_eq!(err["data"]["message"], "bad");
+        // 字段固定为 ok + data，不随内容漂移。
+        let obj = ok.as_object().unwrap();
+        assert_eq!(obj.len(), 2);
+        assert!(obj.contains_key("ok") && obj.contains_key("data"));
+    }
 }

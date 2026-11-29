@@ -187,6 +187,12 @@ code { font-family: var(--px-mono); color: var(--px-accent-2); }
 
 .event-list { max-height: 220px; overflow-y: auto; font-size: 11px; font-family: var(--px-mono); }
 .event-item { padding: 5px 0; border-bottom: 1px solid color-mix(in srgb, var(--px-accent) 10%, transparent); }
+/* [v0.4.0] 可验证溯源：链路按钮/过滤条/提示 */
+.event-trace { background: none; border: none; padding: 0; cursor: pointer; color: var(--px-accent); font: inherit; text-decoration: underline dotted; }
+.event-trace:hover { color: var(--px-warning); }
+.ledger-filter { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 0 10px; color: var(--px-accent); }
+.ledger-filter button { cursor: pointer; background: color-mix(in srgb, var(--px-accent) 14%, transparent); color: inherit; border: 1px solid color-mix(in srgb, var(--px-accent) 30%, transparent); border-radius: 6px; padding: 2px 8px; font: inherit; }
+.ledger-hint { color: var(--px-text-muted, #888); padding: 4px 0 8px; }
 .chart { width: 100%; height: 120px; display: block; margin-bottom: 8px; }
 
 .card-list { display: grid; gap: 8px; max-height: 280px; overflow-y: auto; }

@@ -10,6 +10,7 @@
     session: 'ui', mode: 'standard', theme: 'dark',
     tools: [], events: [], filter: '', subagents: [],
     unify: null, models: [], online: false, credentials: [],
+    ledgerEvents: [], traceFilter: null, // [v0.4.0] 可验证溯源：真实账本事件 + 因果链过滤
   };
 
   let requestSeq = 0;
@@ -185,23 +186,90 @@
     }
     state.events.push({ type: 'tool_call', name, at: Date.now() });
     renderEvents();
+    // 工具写账本后刷新真实溯源事件，让 UI 立即看到可验证的执行链。
+    refreshLedger();
   }
 
   // ---------- 因果账本 ----------
+  /// [v0.4.0] 拉取真实账本事件，供 UI 展示 correlation/causation 溯源链。
+  /// 调研：48% 开发者只在能验证答案时信任 AI；可引用的执行链是入场券。
+  async function refreshLedger() {
+    const result = await rpc('ledger/query', {
+      session: state.session,
+      correlation_id: state.traceFilter || undefined,
+      limit: 50,
+    });
+    if (!result) return;
+    state.ledgerEvents = Array.isArray(result.events) ? result.events : [];
+    renderEvents();
+  }
+
+  function shortId(s, n) {
+    const v = String(s || '');
+    return v.length > n ? v.slice(0, n) + '…' : v;
+  }
+
   function renderEvents() {
-    const recent = state.events.slice(-24);
-    $('event-count').textContent = String(state.events.length);
     const list = $('ledger-list');
-    if (!recent.length) { empty(list, 'empty.events'); }
-    else {
-      list.innerHTML = recent.map((e) =>
-        `<div class="event-item">${new Date(e.at).toLocaleTimeString()} · ${e.type} · ${e.name || ''}</div>`
-      ).join('');
+    // 优先展示后端真实事件（带溯源字段），缺失时回退到本地会话事件。
+    const real = state.ledgerEvents;
+    const count = real.length || state.events.length;
+    $('event-count').textContent = String(count);
+
+    // 过滤状态提示 + 清除按钮（用 DOM 构建，避免注入）。
+    if (state.traceFilter) {
+      const bar = document.createElement('div');
+      bar.className = 'ledger-filter';
+      const label = document.createElement('span');
+      label.textContent = t('ledger.corr') + ': ' + shortId(state.traceFilter, 12);
+      const clear = document.createElement('button');
+      clear.type = 'button';
+      clear.textContent = t('ledger.clear_filter');
+      clear.addEventListener('click', () => { state.traceFilter = null; refreshLedger(); });
+      bar.append(label, clear);
+      list.replaceChildren(bar);
+    } else if (!real.length) {
+      const hint = document.createElement('div');
+      hint.className = 'ledger-hint';
+      hint.textContent = t('ledger.filter_hint');
+      list.append(hint);
     }
+
+    if (real.length) {
+      real.forEach((e) => {
+        const row = document.createElement('div');
+        row.className = 'event-item';
+        row.setAttribute('role', 'listitem');
+        const time = document.createElement('span');
+        time.textContent = new Date(Number(e.ts_ms) || Date.now()).toLocaleTimeString();
+        const type = document.createElement('span');
+        type.textContent = ' · ' + String(e.event_type || '') + ' ';
+        const corr = document.createElement('button');
+        corr.type = 'button';
+        corr.className = 'event-trace';
+        corr.textContent = t('ledger.corr') + ':' + shortId(e.correlation_id, 8);
+        corr.title = String(e.correlation_id || '');
+        corr.addEventListener('click', () => { state.traceFilter = e.correlation_id; refreshLedger(); });
+        const cause = document.createElement('span');
+        cause.textContent = ' ' + t('ledger.cause') + ':' + shortId(e.causation_id, 8);
+        row.append(time, type, corr, cause);
+        list.append(row);
+      });
+    } else if (!state.traceFilter) {
+      state.events.slice(-24).forEach((e) => {
+        const row = document.createElement('div');
+        row.className = 'event-item';
+        row.textContent = new Date(e.at).toLocaleTimeString() + ' · ' + e.type + ' · ' + (e.name || '');
+        list.append(row);
+      });
+      if (!state.events.length) empty(list, 'empty.events');
+    }
+
     if (window.PexusMotion && window.PexusMotion.drawChart) {
       const buckets = 24;
       const density = new Array(buckets).fill(0);
-      state.events.forEach((_, i) => { density[Math.min(buckets - 1, Math.floor(i / 2))] += 1; });
+      const source = real.length ? real : state.events;
+      source.forEach((_, i) => { density[Math.min(buckets - 1, Math.floor(i / buckets))] += 1; });
       window.PexusMotion.drawChart(density);
     }
   }
@@ -455,6 +523,7 @@
     await refreshTools();
     await refreshSubagents();
     await refreshUnifyChat();
+    await refreshLedger();
     setStatus(t('status.ready'));
     toast(t('toast.welcome'));
   }

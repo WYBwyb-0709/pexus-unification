@@ -330,3 +330,37 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 
 - **账本每事件 `sync_data()`**：性能审计指出 `pexus-ledger/src/lib.rs:395-413` 每事件一次 fsync。这是因果账本的 durability 契约（崩溃不丢事件），且 agent runtime 事件量级低、非高吞吐日志系统。改为批量提交会以「崩溃丢事件」为代价，故保留。SQLite 版 `sqlite_store.rs` 的 `append_batch` 已提供批量路径供离线重放等场景使用。
 - **Nostr Schnorr/x-only 公钥**：见上文边界说明，需改加密依赖，本轮不引入。
+
+---
+
+## 18.21 v0.4.0：面向「大家希望的 Agent 工具」的联网调研驱动优化
+
+本轮先联网调研 2026 年开发者对 Agent 工具的真实期望（Stack Overflow 2026 开发者调查、Anthropic 2026 Agentic Coding Trends、MCP 官方最佳实践、Arcade.dev 54 工具模式、AI Expert / Zylos 工具设计指南），再把结论映射到 Pexus 的可落地差距，按 TDD 逐项修复。
+
+### 调研结论（有数据支撑）
+
+| 诉求 | 关键数据 | 来源 |
+| --- | --- | --- |
+| 可验证 / 可追溯 | 48% 仅在能验证答案时信任 AI；仅 6.6% 愿在重要决策信任 AI；93% 认为引用来源重要；diff/溯源/可回滚执行记录是「入场券」 | SO 2026 / Canace / ByteNote |
+| 深度可观测 | 信任度 40%→29%；66% 困扰「几乎对但不完全」；需调用链追踪、逐步回放 | Anthropic 2026 / 53AI |
+| 工具描述与可操作错误 | 描述要回答「做什么/何时用/何时不用/副作用」；错误信息要教 Agent 怎么修（含示例+建议）；命名命名空间化 | MCP 最佳实践 / AI Expert |
+| CLI Agent 友好 | 所有命令提供 `--output json`，输出格式视为稳定 API 契约；操作幂等 | Zylos / Anthropic CLI for Agents |
+| 输出 token 效率 | 7982 个 MCP server 中位 1919 token、P99 31561；需分页/结构化输出 | PolicyLayer |
+
+### 落地优化
+
+| # | 优化 | 调研依据 | 验证 |
+| --- | --- | --- | --- |
+| 1 | CLI 全局 `--output-json`（别名 `--json`），信息型命令输出稳定信封 `{ok,data}`；默认人类可读不变 | CLI for Agents | 端到端实测 `--json status` / `mesh identity` 输出紧凑 JSON |
+| 2 | `tools/call` 同时返回 `structuredContent`（结构化）+ `content`（文本兼容）；错误带稳定 code + suggestion + example | MCP structuredContent / 可操作错误 | bridge 12/12，含新断言 |
+| 3 | 新增 `ledger/query` RPC + GUI 账本可验证溯源视图：展示 correlation/causation 短码，点击链路按因果链过滤回放 | 48% 可验证诉求 / 深度可观测 | headless Chrome 6/6（渲染/溯源按钮/过滤/清除/无 JS 错误） |
+| 4 | `ToolSchema` 增加 `when_to_use` / `examples` / `side_effect_hint`，6 个内置元工具填充真实指导 | 「何时用/何时不用/副作用」 | `meta_tools_carry_agent_guidance` + 序列化字段断言 |
+| 5 | 修复 `initialize` 版本硬编码 0.1.0 → `env!("CARGO_PKG_VERSION")`（一致性 bug） | — | 版本断言测试 RED→GREEN |
+
+### 边界说明
+
+- `structuredContent` 为本次新增字段，与既有 `content` 并存，旧客户端不受影响（向后兼容）。
+- 账本溯源视图展示的是因果链（correlation/causation/event_id），不含 payload 明文（账本加密存储），符合「不把敏感数据暴露给 UI」的安全边界。
+- CLI `--json` 当前覆盖信息型命令（status / mesh status|identity）；变更型命令仍以人类可读为主，避免误用于脚本写入。
+
+**验收**：`scripts/verify.sh` 全绿；workspace 全量测试通过；headless Chrome 账本溯源 6/6；`cargo fmt --all -- --check` 通过；发布前密钥扫描无真实密钥。

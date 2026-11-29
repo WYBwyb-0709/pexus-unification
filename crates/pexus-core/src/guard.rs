@@ -351,6 +351,9 @@ mod tests {
                 description: "git".into(),
                 parameters: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
                 required: vec!["path".into()],
+                when_to_use: None,
+                examples: vec![],
+                side_effect_hint: None,
                 source: None,
             },
             permissions: vec![],
@@ -464,6 +467,9 @@ mod tests {
                 description: "test".into(),
                 parameters: serde_json::json!({"type":"object","properties":{}}),
                 required: vec![],
+                when_to_use: None,
+                examples: vec![],
+                side_effect_hint: None,
                 source: None,
             },
             permissions,
@@ -712,6 +718,9 @@ mod tests {
             description: "strict".into(),
             parameters: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
             required: vec!["path".into()],
+            when_to_use: None,
+            examples: vec![],
+            side_effect_hint: None,
             source: None,
         };
         catalog.rebuild(vec![desc]);
@@ -771,6 +780,9 @@ mod tests {
             description: "path".into(),
             parameters: serde_json::json!({"type":"object","properties":{"path":{"type":"string"}}}),
             required: vec!["path".into()],
+            when_to_use: None,
+            examples: vec![],
+            side_effect_hint: None,
             source: None,
         };
         catalog.rebuild(vec![desc]);

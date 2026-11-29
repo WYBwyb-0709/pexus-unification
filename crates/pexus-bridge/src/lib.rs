@@ -55,6 +55,16 @@ pub trait RpcHandler: Send + Sync {
     fn system_status(&self) -> serde_json::Value {
         serde_json::json!({})
     }
+    /// 账本因果查询：供 UI 做可验证溯源视图（correlation / causation / parent 链）。
+    /// [v0.4.0] 调研：48% 开发者只在能验证答案时信任 AI，溯源是入场券。
+    fn ledger_query(
+        &self,
+        _session: &str,
+        _correlation: Option<&str>,
+        _limit: usize,
+    ) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
     /// 移动端 mesh 节点状态。默认实现保持向后兼容。
     fn mesh_status(&self) -> serde_json::Value {
         serde_json::json!({"npub": null})
@@ -137,7 +147,7 @@ impl<H: RpcHandler + 'static> Bridge<H> {
         let result = match method {
             "initialize" => serde_json::json!({
                 "protocolVersion": "2025-06-18",
-                "serverInfo": {"name": "pexus", "version": "0.1.0"},
+                "serverInfo": {"name": "pexus", "version": env!("CARGO_PKG_VERSION")},
                 "capabilities": {"tools": {}, "resources": false},
             }),
             "ping" => serde_json::json!({"pong": true}),
@@ -152,14 +162,35 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                     .cloned()
                     .unwrap_or(serde_json::json!({}));
                 match self.handler.call_tool(name, args, &ctx, mode) {
-                    Ok(r) => serde_json::json!({
-                        "content": [{"type": "text", "text": r.content.to_string()}],
-                        "isError": !r.ok,
-                        "correlation_id": correlation,
-                    }),
+                    Ok(r) => {
+                        // [v0.4.0] MCP 最佳实践：同时返回结构化内容与文本表示，
+                        // structuredContent 让 Agent 直接消费，text 兼容旧客户端。
+                        let structured = if r.content.is_null() {
+                            serde_json::json!({})
+                        } else {
+                            r.content.clone()
+                        };
+                        let mut out = serde_json::json!({
+                            "content": [{"type": "text", "text": r.content.to_string()}],
+                            "structuredContent": structured,
+                            "isError": !r.ok,
+                            "correlation_id": correlation,
+                        });
+                        // 业务失败（r.ok=false）也要带可操作错误，教 Agent 如何修正。
+                        if !r.ok {
+                            out["error"] = actionable_error(
+                                "TOOL_FAILED",
+                                &r.error.unwrap_or_else(|| "工具执行失败".into()),
+                                name,
+                            );
+                        }
+                        out
+                    }
                     Err(e) => serde_json::json!({
                         "content": [{"type": "text", "text": e.to_string()}],
+                        "structuredContent": {},
                         "isError": true,
+                        "error": actionable_error("TOOL_ERROR", &e.to_string(), name),
                         "correlation_id": correlation,
                     }),
                 }
@@ -211,6 +242,16 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             "model/providers" => self.handler.model_providers(),
             "auth/status" => self.handler.auth_status(),
             "system/status" => self.handler.system_status(),
+            "ledger/query" => {
+                let session = params
+                    .get("session")
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("ui");
+                let correlation = params.get("correlation_id").and_then(|s| s.as_str());
+                let limit = params.get("limit").and_then(|n| n.as_u64()).unwrap_or(50) as usize;
+                let events = self.handler.ledger_query(session, correlation, limit);
+                serde_json::json!({"events": events})
+            }
             "mesh/status" => self.handler.mesh_status(),
             "mesh/identity" => self.handler.mesh_identity(),
             "mesh/flush" => match self.handler.mesh_flush() {
@@ -507,6 +548,26 @@ const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// [v0.4.0] 可操作错误：稳定错误码 + 说明 + 修复建议 + 调用示例。
+/// 调研（Anthropic / MCP 最佳实践）：错误信息要教 Agent 怎么修，而非裸抛异常。
+fn actionable_error(code: &str, message: &str, tool: &str) -> serde_json::Value {
+    let suggestion = match code {
+        "UNKNOWN_METHOD" => "用 tools/list 查看可用方法，确认拼写后重试。",
+        "INVALID_PARAMS" => "检查 params 字段名与类型，参考 tools/list 中该工具的 schema。",
+        "TOOL_ERROR" | "TOOL_FAILED" => {
+            "检查工具实参是否符合 schema；可先用 guide.get 加载使用指南，或缩小参数范围重试。"
+        }
+        "HALTED" => "运行时已急停，需显式恢复后再调用工具。",
+        _ => "核对请求格式（JSON-RPC 2.0）与参数后重试。",
+    };
+    serde_json::json!({
+        "code": code,
+        "message": message,
+        "suggestion": suggestion,
+        "example": {"jsonrpc": "2.0", "method": tool, "params": {}},
+    })
+}
+
 fn parse_headers(text: &str) -> BTreeMapLower {
     let mut out = BTreeMapLower::new();
     for line in text.lines().skip(1) {
@@ -683,12 +744,26 @@ mod tests {
         let b = Bridge::new(Arc::new(MockHandler), None);
         let r = b.handle(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize"}));
         assert_eq!(r["result"]["serverInfo"]["name"], "pexus");
+        // [v0.4.0] initialize 版本必须与实际 crate 版本一致，不得硬编码旧版本。
+        assert_eq!(
+            r["result"]["serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
         let r = b.handle(&serde_json::json!({
             "jsonrpc":"2.0","id":2,"method":"tools/call",
             "params":{"name":"git","arguments":{},"session":"s","correlation_id":"corr-1"}
         }));
         assert_eq!(r["result"]["correlation_id"], "corr-1");
         assert_eq!(r["result"]["isError"], false);
+        // [v0.4.0] MCP 最佳实践：同时返回 structuredContent（结构化）+ text（兼容）。
+        assert_eq!(r["result"]["structuredContent"]["called"], "git");
+        assert!(r["result"]["content"][0]["text"].is_string());
+        // 可操作错误：含稳定 code + 修复建议 + 调用示例（教 Agent 自我修正）。
+        let e = actionable_error("TOOL_ERROR", "参数不合法", "fs.read");
+        assert_eq!(e["code"], "TOOL_ERROR");
+        assert_eq!(e["message"], "参数不合法");
+        assert!(e["suggestion"].as_str().unwrap().len() > 5);
+        assert_eq!(e["example"]["method"], "fs.read");
     }
 
     /// 回归 [agnes-2.5-flash #2]：pexus/halt 必须真正终止 loopback 服务循环。
@@ -735,6 +810,17 @@ mod tests {
         let b = Bridge::new(Arc::new(MockHandler), None);
         b.handle(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"pexus/halt"}));
         assert!(b.halt_flag().load(Ordering::SeqCst));
+    }
+
+    /// [v0.4.0] ledger/query 分发存在且返回 events 数组（可验证溯源的数据来源）。
+    #[test]
+    fn ledger_query_rpc_dispatch() {
+        let b = Bridge::new(Arc::new(MockHandler), None);
+        let r = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"ledger/query",
+            "params":{"session":"ui","limit":20}
+        }));
+        assert!(r["result"]["events"].is_array());
     }
 
     /// 回归 [High] 网络急停未联动：pexus/halt 必须把 halt 转发给 handler，

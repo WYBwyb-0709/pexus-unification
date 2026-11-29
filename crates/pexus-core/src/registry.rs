@@ -97,6 +97,9 @@ impl Registry {
                     description: format!("{} 提供的工具 {}", genome.id, t.name),
                     parameters: serde_json::json!({"type": "object", "properties": {}}),
                     required: vec![],
+                    when_to_use: None,
+                    examples: vec![],
+                    side_effect_hint: None,
                     source: Some(t.schema.clone()),
                 };
                 ToolDescriptor {

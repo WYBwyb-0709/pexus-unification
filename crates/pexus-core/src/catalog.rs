@@ -22,17 +22,31 @@ struct SessionVisibility {
 
 /// 元工具（始终可见，属于 Core 契约的一部分，不是普通插件工具）。
 pub fn meta_tools() -> Vec<ToolDescriptor> {
+    // [v0.4.0] 工具描述遵循 MCP 最佳实践：说明「做什么 / 何时用 / 何时不用 / 副作用」，
+    // 并给出调用示例，帮助 Agent 在有限上下文中正确选择与使用工具。
     let names = [
-        ("guide.get", "加载 Pexus Unification Guide", true),
-        ("ask", "向用户提问或请求审批", true),
-        ("tool.search", "搜索工具目录（PTC 元工具）", true),
-        ("tool.describe", "描述工具详情（PTC 元工具）", true),
-        ("tool.enable", "在当前会话展开工具（PTC 元工具）", true),
-        ("tool.disable", "在当前会话收缩工具（PTC 元工具）", true),
+        ("guide.get", "加载 Pexus Unification Guide", true,
+         "首次处理本仓库任务、或不确定契约/权限/账本规则时先加载；纯闲聊无需调用。",
+         "guide.get(session=\"s1\", name=\"main\")"),
+        ("ask", "向用户提问或请求审批", true,
+         "需要用户澄清歧义，或执行不可逆/外部操作前请求人工确认时调用；不要用于可自行推断的信息。",
+         "ask(question=\"是否允许写入 workspace?\", session=\"s1\")"),
+        ("tool.search", "搜索工具目录（PTC 元工具）", true,
+         "不确定有哪些可用工具、或想按关键词发现工具时调用；已知工具名时直接用 tool.describe。",
+         "tool.search(query=\"git 提交\")"),
+        ("tool.describe", "描述工具详情（PTC 元工具）", true,
+         "需要查看某个工具的参数 schema、权限与副作用时调用；已知完整信息时无需调用。",
+         "tool.describe(name=\"fs.read\")"),
+        ("tool.enable", "在当前会话展开工具（PTC 元工具）", true,
+         "按需加载更多工具进入当前会话上下文（渐进式工具加载）；不要在会话开始时一次性展开全部。",
+         "tool.enable(name=\"shell.exec\", session=\"s1\")"),
+        ("tool.disable", "在当前会话收缩工具（PTC 元工具）", true,
+         "工具已用完、需要降低上下文噪声时调用；不会卸载工具，仅从当前会话隐藏。",
+         "tool.disable(name=\"shell.exec\", session=\"s1\")"),
     ];
     names
         .into_iter()
-        .map(|(name, desc, core)| ToolDescriptor {
+        .map(|(name, desc, core, when_to_use, example)| ToolDescriptor {
             name: name.into(),
             plugin: "pexus.core".into(),
             schema: pexus_types::tool::ToolSchema {
@@ -40,6 +54,18 @@ pub fn meta_tools() -> Vec<ToolDescriptor> {
                 description: desc.into(),
                 parameters: serde_json::json!({"type": "object", "properties": {}}),
                 required: vec![],
+                when_to_use: Some(when_to_use.into()),
+                examples: vec![example.into()],
+                side_effect_hint: Some(
+                    if name == "ask" {
+                        "可能与用户交互并请求审批"
+                    } else if name == "tool.enable" || name == "tool.disable" {
+                        "仅改变当前会话的工具可见性"
+                    } else {
+                        "只读，不改变外部状态"
+                    }
+                    .into(),
+                ),
                 source: None,
             },
             permissions: vec![],
@@ -288,6 +314,9 @@ mod tests {
                 description: format!("about {name}"),
                 parameters: serde_json::json!({}),
                 required: vec![],
+                when_to_use: None,
+                examples: vec![],
+                side_effect_hint: None,
                 source: None,
             },
             permissions: vec![Permission::new("fs:read:/w").unwrap()],
@@ -354,5 +383,30 @@ mod tests {
         c.enable("s", Mode::Ptc, "git_summary").unwrap();
         c.shrink("s");
         assert!(c.expanded("s").is_empty());
+    }
+
+    /// [v0.4.0] MCP 最佳实践：元工具需带 when_to_use / 示例 / 副作用提示，
+    /// 让 Agent 在有限上下文中正确选择工具，而不是仅有一个模糊的 description。
+    #[test]
+    fn meta_tools_carry_agent_guidance() {
+        let tools = meta_tools();
+        for t in &tools {
+            let s = &t.schema;
+            assert!(
+                s.when_to_use.as_ref().is_some_and(|w| w.len() > 5),
+                "{} 缺少 when_to_use 指导",
+                s.name
+            );
+            assert!(!s.examples.is_empty(), "{} 缺少调用示例", s.name);
+            assert!(
+                s.side_effect_hint.as_ref().is_some_and(|h| !h.is_empty()),
+                "{} 缺少副作用提示",
+                s.name
+            );
+        }
+        // 序列化后字段要出现在 tools/list 的 JSON 中（LLM 能看到）。
+        let json = serde_json::to_value(&tools[0]).unwrap();
+        assert!(json["schema"]["when_to_use"].is_string());
+        assert!(json["schema"]["examples"].is_array());
     }
 }

@@ -800,6 +800,25 @@ impl RpcHandler for PexusRuntime {
         })
     }
 
+    fn ledger_query(
+        &self,
+        session: &str,
+        correlation: Option<&str>,
+        limit: usize,
+    ) -> Vec<serde_json::Value> {
+        let q = pexus_types::events::CausalQuery {
+            session: Some(session.to_string()),
+            correlation_id: correlation.map(|s| s.to_string()),
+            limit,
+            ..Default::default()
+        };
+        self.ledger
+            .query(&q)
+            .into_iter()
+            .map(|n| serde_json::to_value(&n).unwrap_or_default())
+            .collect()
+    }
+
     fn mesh_status(&self) -> serde_json::Value {
         self.mesh.status()
     }
@@ -916,6 +935,34 @@ mod tests {
             ..Default::default()
         });
         assert!(!ledger.is_empty());
+    }
+
+    /// [v0.4.0] 可验证溯源：ledger/query 通过 RPC 返回带 correlation/causation 的事件，
+    /// UI 可据此展示调用链，降低「48% 只在能验证时信任」的验证成本。
+    #[test]
+    fn ledger_query_via_rpc_exposes_causation() {
+        use pexus_bridge::RpcHandler;
+        let rt = PexusRuntime::new(cfg()).unwrap();
+        rt.init_session("trace").unwrap();
+        let ctx = CausationContext::root("trace", Mode::Standard);
+        rt.call_tool(
+            "echo",
+            serde_json::json!({"text":"trace"}),
+            &ctx,
+            Mode::Standard,
+        )
+        .unwrap();
+        let events = rt.ledger_query("trace", None, 20);
+        assert!(!events.is_empty(), "账本应有事件");
+        let e = &events[0];
+        assert!(e.get("causation_id").is_some(), "事件应带 causation_id");
+        assert!(e.get("correlation_id").is_some(), "事件应带 correlation_id");
+        assert!(e.get("event_id").is_some(), "事件应带 event_id");
+        // 按 correlation 过滤应能精确回放单条因果链。
+        let corr = e["correlation_id"].as_str().unwrap();
+        let filtered = rt.ledger_query("trace", Some(corr), 20);
+        assert!(!filtered.is_empty());
+        assert!(filtered.iter().all(|x| x["correlation_id"] == corr));
     }
 
     #[test]

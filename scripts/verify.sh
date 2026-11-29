@@ -97,6 +97,8 @@ grep -q 'data-theme="light"' ui/styles/tokens.css || { echo "    FAIL 缺少浅�
 grep -qE "^[[:space:]]*en:[[:space:]]*\{" ui/src/i18n.js || { echo "    FAIL 缺少英文字典"; FAILED=1; }
 grep -qE "^[[:space:]]*zh:[[:space:]]*\{" ui/src/i18n.js || { echo "    FAIL 缺少中文字典"; FAILED=1; }
 for js in ui/src/*.js; do node --check "$js" >/dev/null 2>&1 || { echo "    FAIL JS 语法 $js"; FAILED=1; }; done
+grep -q 'ledger/query' crates/pexus-bridge/src/lib.rs || { echo "    FAIL 缺少账本溯源 RPC ledger/query"; FAILED=1; }
+grep -q 'refreshLedger' ui/src/app.js || { echo "    FAIL UI 未接入账本溯源"; FAILED=1; }
 [ "$FAILED" -eq 0 ] && echo "    PASS"
 
 echo "==> 移动端 PWA 静态门禁"

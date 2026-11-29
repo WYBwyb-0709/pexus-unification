@@ -34,6 +34,15 @@ pub struct ToolSchema {
     pub parameters: serde_json::Value,
     #[serde(default)]
     pub required: Vec<String>,
+    /// 何时应当使用该工具 / 何时不应使用（MCP 最佳实践：帮 Agent 正确选择工具）。
+    #[serde(default)]
+    pub when_to_use: Option<String>,
+    /// 调用示例，帮助 Agent 构造正确实参。
+    #[serde(default)]
+    pub examples: Vec<String>,
+    /// 副作用提示（读/写/外部/不可逆），供 Agent 判断是否需要审批。
+    #[serde(default)]
+    pub side_effect_hint: Option<String>,
     /// schema 文件路径（相对插件根，由 Core 展开）。
     #[serde(default)]
     pub source: Option<String>,
@@ -230,6 +239,9 @@ mod tests {
                 description: "Summarize git commits".into(),
                 parameters: serde_json::json!({"type":"object","properties":{"count":{"type":"number"}}}),
                 required: vec!["count".into()],
+                when_to_use: None,
+                examples: vec![],
+                side_effect_hint: None,
                 source: None,
             },
             permissions: vec![Permission::new("shell:git").unwrap()],
