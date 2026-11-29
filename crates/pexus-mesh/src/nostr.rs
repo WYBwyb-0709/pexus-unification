@@ -1,5 +1,12 @@
 //! Nostr relay 备用通道：NIP-01 事件（kind 4 加密私信）+ WebSocket 发布/订阅。
 //! P2P 直连失败时，消息经 relay 中转；relay 不解密正文，仅存储转发密文。
+//!
+//! ⚠️ 兼容性声明：本模块实现的是**私有 mesh relay 变体，不兼容标准 Nostr relay**。
+//! 事件 pubkey 使用 33 字节压缩 secp256k1 公钥，签名使用 ECDSA over SHA-256；
+//! 标准 NIP-01 要求 x-only（32 字节）公钥与 BIP-340 Schnorr 签名。
+//! 现有 Identity 仅提供 `public_xonly_hex()`，没有 Schnorr 签名能力，
+//! 而启用 secp256k1 的 schnorrsig feature 需改动依赖（本项目禁止新增依赖），
+//! 因此本项不作为必修修复；本模块只能与项目自带的私有 relay 互通。
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,12 +36,14 @@ pub struct NostrEvent {
 impl NostrEvent {
     /// 构造并签名一个加密私信事件（kind 4）。
     /// tags[0] = ["p", 接收方压缩公钥 hex]。
-    /// 注：pubkey 用 secp256k1 压缩形式（33B），签名用 ECDSA；relay 仅做存储转发，
-    /// 不要求 BIP-340 Schnorr，故此处为 NIP-01 的 ECDSA 变体（见文档）。
+    /// 注：pubkey 用 secp256k1 压缩形式（33B），签名用 ECDSA；本项目私有 relay
+    /// 不要求 BIP-340 Schnorr，故为标准 Nostr 不兼容的变体（详见模块顶部说明）。
     pub fn encrypted_dm(identity: &Identity, to: &str, ciphertext: String, ts: i64) -> Self {
         let pubkey = identity.public_hex();
         let tags = vec![vec!["p".to_string(), to.to_string()]];
-        let serialized = json!([0, pubkey, ts, 4, tags, ciphertext]);
+        // MeshMessage.ts 是毫秒；NIP-01 created_at 要求 Unix 秒。
+        let created_at = ts / 1000;
+        let serialized = json!([0, pubkey, created_at, 4, tags, ciphertext]);
         let canonical = serde_json::to_string(&serialized).expect("event canonical");
         let digest = Sha256::digest(canonical.as_bytes());
         let mut id_bytes = [0u8; 32];
@@ -44,7 +53,7 @@ impl NostrEvent {
         Self {
             id,
             pubkey,
-            created_at: ts,
+            created_at,
             kind: 4,
             tags,
             content: ciphertext,
@@ -231,6 +240,7 @@ mod tests {
         let b = Identity::generate();
         let event = NostrEvent::encrypted_dm(&a, &b.public_hex(), "cipher".into(), 123456);
         assert_eq!(event.kind, 4);
+        assert_eq!(event.created_at, 123, "毫秒 ts 必须转换为秒");
         assert!(event.verify().is_ok());
         assert_eq!(event.recipient(), Some(b.public_hex().as_str()));
         let mut tampered = event.clone();

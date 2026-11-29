@@ -79,6 +79,10 @@ pub trait RpcHandler: Send + Sync {
     fn mesh_flush(&self) -> pexus_types::Result<usize> {
         Err(pexus_types::PexusError::NotFound("Mesh 不可用".into()))
     }
+    /// 急停转发到处理层。默认实现保持向后兼容。
+    fn halt(&self, _reason: &str) -> serde_json::Value {
+        serde_json::json!({"ok": false})
+    }
 }
 
 /// Bridge。
@@ -252,8 +256,14 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                 }
             }
             "pexus/halt" => {
+                let reason = params
+                    .get("reason")
+                    .and_then(|r| r.as_str())
+                    .unwrap_or("bridge pexus/halt");
+                // 网络急停必须联动运行时核心，否则 call_tool / system/status 仍看到未急停。
+                let runtime = self.handler.halt(reason);
                 self.halt.store(true, Ordering::SeqCst);
-                serde_json::json!({"halted": true})
+                serde_json::json!({"halted": true, "runtime": runtime})
             }
             _ => serde_json::json!({"error": format!("未知方法: {method}")}),
         };
@@ -357,6 +367,8 @@ impl<H: RpcHandler + 'static> Bridge<H> {
     }
 
     fn handle_connection(&self, mut stream: TcpStream) -> Result<()> {
+        // 每个连接线程阻塞 read 必须有超时，避免空闲连接长期占满 MAX_CONNECTIONS。
+        let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
         let mut buf = Vec::new();
         let mut temp = [0u8; 4096];
         let header_end;
@@ -370,7 +382,15 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             buf.extend_from_slice(&temp[..n]);
             if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
                 header_end = pos + 4;
+                if header_end > MAX_HEADER_BYTES {
+                    write_http(&mut stream, 431, "{\"error\":\"headers too large\"}")?;
+                    return Err(PexusError::Budget("HTTP 头超过 8KB".into()));
+                }
                 break;
+            }
+            if buf.len() > MAX_HEADER_BYTES {
+                write_http(&mut stream, 431, "{\"error\":\"headers too large\"}")?;
+                return Err(PexusError::Budget("HTTP 头超过 8KB".into()));
             }
         }
         let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
@@ -387,6 +407,10 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             .get("content-length")
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(0);
+        if content_len > MAX_BODY_BYTES {
+            write_http(&mut stream, 413, "{\"error\":\"body too large\"}")?;
+            return Err(PexusError::Budget("HTTP body 超过 1MB".into()));
+        }
         while buf.len() - header_end < content_len {
             let n = stream
                 .read(&mut temp)
@@ -395,6 +419,10 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                 break;
             }
             buf.extend_from_slice(&temp[..n]);
+            if buf.len() - header_end > MAX_BODY_BYTES {
+                write_http(&mut stream, 413, "{\"error\":\"body too large\"}")?;
+                return Err(PexusError::Budget("HTTP body 超过 1MB".into()));
+            }
         }
         let body = buf[header_end..].to_vec();
         let first_line = header_text.lines().next().unwrap_or("");
@@ -404,6 +432,7 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             .map_or(false, |v| v.eq_ignore_ascii_case("websocket"));
 
         if path == "/halt" {
+            let _ = self.handler.halt("bridge /halt");
             self.halt.store(true, Ordering::SeqCst);
             write_http(&mut stream, 200, "{\"halted\":true}")?;
             return Ok(());
@@ -450,6 +479,16 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            // 同一连接内收到 pexus/halt 后，后续帧一律拒绝，不再进入 handler。
+            if self.is_halted() {
+                let error = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": request.get("id").cloned().unwrap_or(serde_json::Value::Null),
+                    "error": {"code": -32000, "message": "运行时已急停"},
+                });
+                write_ws_text(stream, error.to_string().as_bytes())?;
+                return Ok(());
+            }
             let response = self.handle(&request);
             write_ws_text(stream, response.to_string().as_bytes())?;
         }
@@ -461,6 +500,12 @@ impl<H: RpcHandler + 'static> Bridge<H> {
 struct BufWriterLock<'a>(std::io::StdoutLock<'a>);
 
 type BTreeMapLower = std::collections::BTreeMap<String, String>;
+
+/// 单连接资源上限：防止 header/body/WS 帧无限缓冲与空闲连接长期占线。
+const MAX_HEADER_BYTES: usize = 8 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn parse_headers(text: &str) -> BTreeMapLower {
     let mut out = BTreeMapLower::new();
@@ -538,6 +583,10 @@ fn read_ws_frame(
                     offset = 10;
                 }
             }
+            // 64 位长度可声明数 GB 负载：必须在分配前拒绝。
+            if len > MAX_WS_FRAME_BYTES {
+                return Err(PexusError::Budget("WebSocket 帧超过 1MB".into()));
+            }
             // RFC 6455：mask key 固定 4 字节，位于扩展长度之后（offset 处）。
             // 旧代码误用 mask_offset = offset，导致 masked 帧 payload 起点错位、
             // 掩码错误 —— 浏览器客户端（必发 masked 帧）的 WebSocket 完全不可用。
@@ -577,6 +626,9 @@ fn read_ws_frame(
             return Ok(None);
         }
         pending.extend_from_slice(&temp[..n]);
+        if pending.len() > MAX_WS_FRAME_BYTES + 32 {
+            return Err(PexusError::Budget("WebSocket 缓冲超过 1MB".into()));
+        }
     }
 }
 
@@ -683,6 +735,196 @@ mod tests {
         let b = Bridge::new(Arc::new(MockHandler), None);
         b.handle(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"pexus/halt"}));
         assert!(b.halt_flag().load(Ordering::SeqCst));
+    }
+
+    /// 回归 [High] 网络急停未联动：pexus/halt 必须把 halt 转发给 handler，
+    /// 使 RpcHandler::call_tool 与 system/status 看到同一急停状态。
+    struct RecordingHandler {
+        halted: AtomicBool,
+        calls: AtomicUsize,
+    }
+
+    impl RecordingHandler {
+        fn new() -> Self {
+            Self {
+                halted: AtomicBool::new(false),
+                calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl RpcHandler for RecordingHandler {
+        fn list_tools(&self, _: Mode, _: &str) -> Vec<ToolDescriptor> {
+            vec![]
+        }
+        fn call_tool(
+            &self,
+            name: &str,
+            _: serde_json::Value,
+            _: &CausationContext,
+            _: Mode,
+        ) -> Result<ToolResult> {
+            if self.halted.load(Ordering::SeqCst) {
+                return Err(PexusError::Halted("handler halted".into()));
+            }
+            Ok(ToolResult::success(serde_json::json!({"called": name})))
+        }
+        fn guide(&self, _: &str) -> String {
+            "guide".into()
+        }
+        fn set_mode(&self, _: &str, _: Mode, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn current_mode(&self, _: &str) -> Mode {
+            Mode::Standard
+        }
+        fn halt(&self, _reason: &str) -> serde_json::Value {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.halted.store(true, Ordering::SeqCst);
+            serde_json::json!({"ok": true})
+        }
+        fn system_status(&self) -> serde_json::Value {
+            serde_json::json!({"halted": self.halted.load(Ordering::SeqCst)})
+        }
+    }
+
+    #[test]
+    fn rpc_halt_forwards_to_handler() {
+        let handler = Arc::new(RecordingHandler::new());
+        let b = Bridge::new(handler.clone(), None);
+        let r = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"pexus/halt","params":{"reason":"test"}
+        }));
+        assert_eq!(r["result"]["halted"], true);
+        assert_eq!(handler.calls.load(Ordering::SeqCst), 1);
+        assert!(handler.halted.load(Ordering::SeqCst));
+        let status =
+            b.handle(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"system/status"}));
+        assert_eq!(status["result"]["halted"], true);
+        let call = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"echo"}
+        }));
+        assert_eq!(call["result"]["isError"], true, "call={call}");
+    }
+
+    /// 回归 [High]：同一 WS 连接收到 halt 后，后续帧必须被拒绝执行，
+    /// 即使 handler 自身没有实现 halt 检查（MockHandler 就是这种情况）。
+    #[test]
+    fn websocket_halt_rejects_later_frames() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let b = Bridge::new(Arc::new(MockHandler), None);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = b.handle_connection(stream);
+        });
+
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let key = "dGhlIHNhbXBsZSBub25jZQ==";
+        let handshake = format!(
+            "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        client.write_all(handshake.as_bytes()).unwrap();
+        let mut resp = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            client.read_exact(&mut byte).unwrap();
+            resp.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101"));
+
+        client
+            .write_all(&masked_ws_frame(
+                br#"{"jsonrpc":"2.0","id":1,"method":"pexus/halt"}"#,
+            ))
+            .unwrap();
+        let halted: serde_json::Value = serde_json::from_str(&read_ws_reply(&mut client)).unwrap();
+        assert_eq!(halted["result"]["halted"], true, "halted={halted}");
+
+        client
+            .write_all(&masked_ws_frame(
+                br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo"}}"#,
+            ))
+            .unwrap();
+        let reply = read_ws_reply(&mut client);
+        let rejected: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert!(
+            rejected.get("error").is_some() || rejected["result"]["isError"] == true,
+            "halt 后的 tools/call 必须被拒绝: {reply}"
+        );
+        drop(client);
+        server.join().unwrap();
+    }
+
+    /// 回归 [Medium]：HTTP 头超过 8KB 必须断开且返回错误，不能无限缓冲。
+    #[test]
+    fn oversized_http_header_disconnects() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let b = Bridge::new(Arc::new(MockHandler), None);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            b.handle_connection(stream)
+        });
+
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        client.write_all(&vec![b'A'; 9 * 1024]).unwrap();
+        let mut resp = String::new();
+        let _ = client.read_to_string(&mut resp);
+        assert!(resp.contains("431") || resp.is_empty(), "resp={resp}");
+        let result = server.join().unwrap();
+        assert!(result.is_err(), "超限头应返回错误并断开");
+    }
+
+    /// 回归 [Medium]：Content-Length 超过 1MB 必须在读取 body 前拒绝。
+    #[test]
+    fn oversized_http_body_rejected() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let b = Bridge::new(Arc::new(MockHandler), None);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            b.handle_connection(stream)
+        });
+
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+            .unwrap();
+        let header = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+            1024 * 1024 + 1
+        );
+        client.write_all(header.as_bytes()).unwrap();
+        let mut resp = String::new();
+        let _ = client.read_to_string(&mut resp);
+        assert!(resp.contains("413"), "resp={resp}");
+        assert!(server.join().unwrap().is_err());
+    }
+
+    /// 回归 [Medium]：WS 64 位长度帧必须被拒绝，pending 不得膨胀到数 GB。
+    #[test]
+    fn oversized_ws_frame_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let mut server = listener.accept().unwrap().0;
+        let mut pending = vec![0x81u8, 0xFF, 0x7F];
+        pending.extend_from_slice(&(1u64 << 40).to_be_bytes());
+        pending.extend_from_slice(&[0, 0, 0, 0]); // mask
+        let mut temp = [0u8; 4096];
+        let result = read_ws_frame(&mut server, &mut pending, &mut temp);
+        assert!(result.is_err(), "超大 WS 帧必须返回错误");
+        drop(client);
     }
 
     #[test]

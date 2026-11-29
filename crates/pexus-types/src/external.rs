@@ -422,6 +422,9 @@ pub struct ImportedConversation {
     pub source: ChatSource,
     pub source_id: String,
     pub title: Option<String>,
+    /// 协作项目名（WorkBuddy/CodeBuddy 生态的 projectName）。
+    #[serde(default)]
+    pub project_name: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
     pub messages: Vec<ImportedMessage>,
@@ -436,14 +439,43 @@ impl ImportedConversation {
     }
 
     /// 计算内容哈希（用于去重与版本链）。
+    /// 逐字段增量哈希，避免为计算哈希深拷贝整段对话正文（大文件导入的内存峰值）。
     pub fn compute_hash(&self) -> String {
         use sha2::{Digest, Sha256};
-        let mut clone = self.clone();
-        clone.hash.clear();
-        clone.id.clear();
-        clone.imported_at = 0;
-        let body = serde_json::to_vec(&clone).unwrap_or_default();
-        hex::encode(Sha256::digest(&body))
+        fn feed(h: &mut Sha256, tag: u8, bytes: &[u8]) {
+            h.update([tag]);
+            h.update((bytes.len() as u64).to_be_bytes());
+            h.update(bytes);
+        }
+        fn feed_opt(h: &mut Sha256, opt: Option<&str>, tag: u8) {
+            match opt {
+                Some(s) => feed(h, tag, s.as_bytes()),
+                None => h.update([0]),
+            }
+        }
+        let mut h = Sha256::new();
+        feed(&mut h, 1, self.source.as_str().as_bytes());
+        feed(&mut h, 2, self.source_id.as_bytes());
+        feed_opt(&mut h, self.title.as_deref(), 3);
+        feed_opt(&mut h, self.project_name.as_deref(), 4);
+        h.update(self.created_at.to_be_bytes());
+        h.update(self.updated_at.to_be_bytes());
+        h.update((self.messages.len() as u64).to_be_bytes());
+        for m in &self.messages {
+            feed(&mut h, 5, m.role.as_bytes());
+            feed(&mut h, 6, m.content.as_bytes());
+            h.update(m.timestamp.to_be_bytes());
+            h.update([if m.tool_calls.is_some() { 1 } else { 0 }]);
+            if let Some(tc) = &m.tool_calls {
+                feed(&mut h, 7, &serde_json::to_vec(tc).unwrap_or_default());
+            }
+            h.update([if m.attachments.is_some() { 1 } else { 0 }]);
+            if let Some(at) = &m.attachments {
+                feed(&mut h, 8, &serde_json::to_vec(at).unwrap_or_default());
+            }
+        }
+        h.update([if self.redacted { 1 } else { 0 }]);
+        hex::encode(h.finalize())
     }
 }
 
@@ -518,6 +550,7 @@ mod tests {
             source: ChatSource::Trae,
             source_id: "abc".into(),
             title: None,
+            project_name: None,
             created_at: 0,
             updated_at: 0,
             messages: vec![],

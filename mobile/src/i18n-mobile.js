@@ -44,6 +44,7 @@
       'msg.peer': '对方',
       'toast.sent': '已发送（{0}）',
       'toast.queued': '两条通道均不可达，消息已入离线队列',
+      'toast.send_failed': '发送失败，请重试',
       'toast.loaded': '已加载 {0} 条会话',
     },
     en: {
@@ -87,6 +88,7 @@
       'msg.peer': 'Peer',
       'toast.sent': 'Sent via {0}',
       'toast.queued': 'Both channels unreachable, message queued offline',
+      'toast.send_failed': 'Send failed, please retry',
       'toast.loaded': 'Loaded {0} conversations',
     },
   };

@@ -237,6 +237,30 @@ impl SqliteEventStore {
     /// 校验整条链的完整性：相邻指针连续 + 每个 hash 与内容重算值一致。
     /// 后者可检测写入后 payload 被直接篡改（绕过 append 校验）的场景。[gpt-5.5 审查 #6]
     pub fn verify_chain(&self) -> Result<bool> {
+        // [v0.3.0 #L2] 先校验 DB 的 hash 列与 payload 内 hash 一致，
+        // 否则直接篡改 DB 列（payload 不变）可绕过下方的内容重算校验。
+        {
+            let conn = self.conn.lock();
+            let mut stmt = conn
+                .prepare("SELECT hash, payload FROM raw_events ORDER BY seq")
+                .map_err(|e| PexusError::Io(format!("校验 hash 列失败: {e}")))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let col_hash: String = r.get(0)?;
+                    let payload: String = r.get(1)?;
+                    Ok((col_hash, payload))
+                })
+                .map_err(|e| PexusError::Io(format!("读取 hash 列失败: {e}")))?;
+            for row in rows {
+                let (col_hash, payload) =
+                    row.map_err(|e| PexusError::Io(format!("解析 hash 列失败: {e}")))?;
+                let decoded: RawEvent = serde_json::from_str(&payload)
+                    .map_err(|e| PexusError::Serialization(format!("校验 payload 失败: {e}")))?;
+                if decoded.hash != col_hash {
+                    return Ok(false);
+                }
+            }
+        }
         let events = self.all()?;
         if events.is_empty() {
             return Ok(true);
@@ -330,6 +354,25 @@ mod tests {
             stmt.query_row([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
         let decoded: RawEvent = serde_json::from_str(&payload).unwrap();
         assert_eq!(decoded.hash, col_hash); // DB 列与 payload 内 hash 一致
+    }
+
+    /// 回归 [v0.3.0 #L2]：直接篡改 DB 的 hash 列（payload 不变）必须被 verify_chain 检出。
+    /// 此前 decode 只读 payload，完全忽略 hash 列，链校验对 DB 列篡改无效。
+    #[test]
+    fn verify_chain_detects_tampered_hash_column() {
+        let store = SqliteEventStore::in_memory().unwrap();
+        let a = event("a", "");
+        store.append(&a).unwrap();
+        // 篡改 DB 的 hash 列，payload 保持原样。
+        {
+            let conn = store.conn.lock();
+            conn.execute("UPDATE raw_events SET hash = 'deadbeef'", [])
+                .unwrap();
+        }
+        assert!(
+            !store.verify_chain().unwrap(),
+            "DB hash 列被篡改，verify_chain 必须返回 false"
+        );
     }
 
     #[test]

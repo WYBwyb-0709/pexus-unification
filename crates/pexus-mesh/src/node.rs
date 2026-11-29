@@ -2,9 +2,11 @@
 //! 正文用 ECDH 派生的 AES-GCM 密钥加密，relay 只见密文；维护会话与去重。
 
 use std::collections::VecDeque;
+use std::io::Write;
 use std::sync::Arc;
+use std::time::Duration;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use pexus_types::{PexusError, Result};
 use serde::{Deserialize, Serialize};
 
@@ -66,12 +68,17 @@ pub struct MeshNode {
     bound_addr: RwLock<String>,
     /// 持久化路径（cache/mesh/inbox.json），None 表示纯内存（测试用）。
     store_path: Option<std::path::PathBuf>,
+    /// 串行化落盘，避免并发 persist 互相截断临时文件。
+    persist_lock: Mutex<()>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
 struct MeshStore {
     inbox: Vec<MeshMessage>,
     conversations: Vec<MeshConversation>,
+    /// v0.2.0 及以前的 store 没有该字段，加载时按空队列兼容。
+    #[serde(default)]
+    pending: VecDeque<MeshMessage>,
 }
 
 impl MeshNode {
@@ -94,11 +101,13 @@ impl MeshNode {
             .collect();
         let mut inbox = Vec::new();
         let mut conversations = Vec::new();
+        let mut pending = VecDeque::new();
         if let Some(path) = &store_path {
             if let Ok(s) = std::fs::read_to_string(path) {
                 if let Ok(store) = serde_json::from_str::<MeshStore>(&s) {
                     inbox = store.inbox;
                     conversations = store.conversations;
+                    pending = store.pending;
                 }
             }
         }
@@ -109,37 +118,54 @@ impl MeshNode {
             config,
             inbox: RwLock::new(inbox),
             conversations: RwLock::new(conversations),
-            pending: RwLock::new(VecDeque::new()),
+            pending: RwLock::new(pending),
             bound_addr: RwLock::new(String::new()),
             store_path,
+            persist_lock: Mutex::new(()),
         }
     }
 
-    /// 原子落盘收件箱与会话（tmp + rename，避免半写损坏）。
+    /// 原子落盘收件箱、会话与离线队列。
+    /// 串行化 + 唯一 tmp + 0600 原子创建 + sync_all 后 rename，避免并发写坏文件与权限窗口。
     fn persist(&self) {
         let path = match &self.store_path {
             Some(p) => p,
             None => return,
         };
+        let _guard = self.persist_lock.lock();
         let store = MeshStore {
             inbox: self.inbox.read().clone(),
             conversations: self.conversations.read().clone(),
+            pending: self.pending.read().clone(),
         };
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            if let Err(e) = std::fs::create_dir_all(parent) {
+                eprintln!("[pexus-mesh] 创建持久化目录失败: {e}");
+                return;
+            }
         }
-        let tmp = path.with_extension("json.tmp");
-        let ok = std::fs::File::create(&tmp)
-            .ok()
-            .and_then(|f| serde_json::to_writer(std::io::BufWriter::new(f), &store).ok());
-        if ok.is_some() {
+        let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+        let result = (|| -> std::io::Result<()> {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
             }
-            let _ = std::fs::rename(&tmp, path);
-        } else {
+            let mut file = opts.open(&tmp)?;
+            {
+                let mut writer = std::io::BufWriter::new(&mut file);
+                serde_json::to_writer(&mut writer, &store)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                writer.flush()?;
+            }
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, path)
+        })();
+        if let Err(e) = result {
+            eprintln!("[pexus-mesh] 持久化失败: {e}");
             let _ = std::fs::remove_file(&tmp);
         }
     }
@@ -160,13 +186,17 @@ impl MeshNode {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| PexusError::Io(format!("创建身份目录失败: {e}")))?;
             }
-            std::fs::write(path, id.nsec())
-                .map_err(|e| PexusError::Io(format!("写入身份失败: {e}")))?;
+            // 以 0600 原子创建，避免先 0644 写入再 chmod 的权限窗口。
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
             }
+            opts.open(path)
+                .and_then(|mut f| f.write_all(id.nsec().as_bytes()))
+                .map_err(|e| PexusError::Io(format!("写入身份失败: {e}")))?;
             Ok(id)
         }
     }
@@ -192,30 +222,49 @@ impl MeshNode {
             .await?;
         *self.bound_addr.write() = addr;
 
-        // Nostr 订阅：为每个 relay 起一个后台任务。
+        // Nostr 订阅：为每个 relay 起一个常驻后台任务（断线自动重连）。
         let relays = self.relays.read().clone();
         for relay in relays {
             let node = self.clone();
             tokio::spawn(async move {
-                let since = chrono::Utc::now().timestamp() - 86400;
-                if let Err(e) = relay
-                    .subscribe(node.identity.clone(), since, move |msg| {
-                        if let Err(e) = node.receive(msg) {
-                            eprintln!("[pexus-mesh] Nostr 消息处理失败: {e}");
-                        }
-                    })
-                    .await
-                {
-                    eprintln!("[pexus-mesh] Nostr 订阅中断: {e}");
-                }
+                node.subscribe_relay(relay).await;
             });
         }
         Ok(())
     }
 
-    /// 添加 relay。
-    pub fn add_relay(&self, url: String) {
-        self.relays.write().push(NostrRelay::new(url));
+    /// 单个 relay 的订阅任务：断线后按 5s 退避重连，永不退出。
+    async fn subscribe_relay(self: Arc<Self>, relay: NostrRelay) {
+        const BACKOFF: Duration = Duration::from_secs(5);
+        let since = chrono::Utc::now().timestamp() - 86400;
+        loop {
+            let identity = self.identity.clone();
+            let node = self.clone();
+            if let Err(e) = relay
+                .subscribe(identity, since, move |msg| {
+                    if let Err(e) = node.receive(msg) {
+                        eprintln!("[pexus-mesh] Nostr 消息处理失败: {e}");
+                    }
+                })
+                .await
+            {
+                eprintln!("[pexus-mesh] Nostr 订阅中断: {e}");
+            }
+            tokio::time::sleep(BACKOFF).await;
+        }
+    }
+
+    /// 添加 relay；若在 tokio runtime 中则立即启动订阅任务。
+    /// CLI 同步上下文没有 runtime，此时不 spawn，下次 start() 会统一订阅。
+    pub fn add_relay(self: &Arc<Self>, url: String) {
+        let relay = NostrRelay::new(url);
+        self.relays.write().push(relay.clone());
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let node = self.clone();
+            handle.spawn(async move {
+                node.subscribe_relay(relay).await;
+            });
+        }
     }
 
     pub fn relay_urls(&self) -> Vec<String> {
@@ -257,21 +306,16 @@ impl MeshNode {
         let target = resolve_public_key(to)?;
         let shared = shared_secret(&self.identity, &target)?;
         let body = encrypt_body(&shared, plaintext)?;
+        // 只构造一条消息：P2P 与 Nostr 降级复用同一 ID。
+        // P2P 即使已送达但 Ack 丢失，接收端也能按 ID 去重，避免重复投递。
+        let mut msg = MeshMessage::new(&self.identity, target, body, true, Channel::P2p);
 
         // 1) P2P 直连。
         if let Some(addr) = peer_addr {
-            let mut msg = MeshMessage::new(
-                &self.identity,
-                target.clone(),
-                body.clone(),
-                true,
-                Channel::P2p,
-            );
             if self.p2p.send(addr, &msg).await.is_ok() {
-                msg.channel = Channel::P2p;
                 self.record_outgoing(&msg, plaintext);
                 return Ok(DeliveryReport {
-                    id: msg.id.clone(),
+                    id: msg.id,
                     channel: Channel::P2p,
                     via_relay: None,
                     p2p_failed: false,
@@ -279,23 +323,16 @@ impl MeshNode {
             }
         }
 
-        // 2) Nostr relay 备用。
+        // 2) Nostr relay 备用：通道字段可变，但 id 保持不变。
+        msg.channel = Channel::Nostr;
         let relays = self.relays.read().clone();
         for relay in &relays {
-            let msg = MeshMessage::new(
-                &self.identity,
-                target.clone(),
-                body.clone(),
-                true,
-                Channel::Nostr,
-            );
-            let ts = msg.ts;
             let event = NostrEvent::encrypted_dm(
                 &self.identity,
-                &target,
+                &msg.to,
                 serde_json::to_string(&msg)
                     .map_err(|_| PexusError::Config("消息序列化失败".into()))?,
-                ts,
+                msg.ts,
             );
             if relay.publish(&event).await.is_ok() {
                 self.record_outgoing(&msg, plaintext);
@@ -309,11 +346,16 @@ impl MeshNode {
         }
 
         // 3) 离线队列：两条路都不通，保留密文待重试。
-        let msg = MeshMessage::new(&self.identity, target, body, true, Channel::Nostr);
-        self.pending.write().push_back(msg.clone());
+        self.enqueue_pending(msg);
         Err(PexusError::Io(
             "P2P 与所有 Nostr relay 均不可达，消息已入离线队列".into(),
         ))
+    }
+
+    /// 入离线队列并立即落盘，防止进程重启丢失。
+    fn enqueue_pending(&self, msg: MeshMessage) {
+        self.pending.write().push_back(msg);
+        self.persist();
     }
 
     fn record_outgoing(&self, msg: &MeshMessage, plaintext: &str) {
@@ -345,8 +387,10 @@ impl MeshNode {
         if !msg.is_for(&self.identity.public_hex()) {
             return Err(PexusError::Policy("消息目标不是本节点".into()));
         }
-        if self.inbox.read().iter().any(|m| m.id == msg.id) {
-            return Ok(()); // 去重
+        // 去重检查与插入必须在同一写锁内，否则 P2P/Nostr 并发收到同一消息会重复入库。
+        let mut inbox = self.inbox.write();
+        if inbox.iter().any(|m| m.id == msg.id) {
+            return Ok(());
         }
         let plaintext = if msg.encrypted {
             let shared = shared_secret(&self.identity, &msg.from)?;
@@ -355,25 +399,27 @@ impl MeshNode {
             msg.body.clone()
         };
         let preview = truncate(&plaintext, 40);
-        let mut convs = self.conversations.write();
-        if let Some(c) = convs.iter_mut().find(|c| c.peer == msg.from) {
-            c.last_ts = msg.ts;
-            c.count += 1;
-            c.last_preview = preview.clone();
-        } else {
-            convs.push(MeshConversation {
-                peer: msg.from.clone(),
-                last_ts: msg.ts,
-                count: 1,
-                last_preview: preview,
-            });
+        {
+            let mut convs = self.conversations.write();
+            if let Some(c) = convs.iter_mut().find(|c| c.peer == msg.from) {
+                c.last_ts = msg.ts;
+                c.count += 1;
+                c.last_preview = preview.clone();
+            } else {
+                convs.push(MeshConversation {
+                    peer: msg.from.clone(),
+                    last_ts: msg.ts,
+                    count: 1,
+                    last_preview: preview,
+                });
+            }
         }
-        drop(convs);
         // 收件箱存明文供 UI 直接展示（持久化到 cache/mesh/inbox.json，不入因果账本）。
         let mut stored = msg;
         stored.body = plaintext;
         stored.encrypted = false;
-        self.inbox.write().push(stored);
+        inbox.push(stored);
+        drop(inbox);
         self.persist();
         Ok(())
     }
@@ -414,39 +460,61 @@ impl MeshNode {
         })
     }
 
-    /// 重试离线队列（对每条消息尝试 P2P 首个已知地址，再遍历 relay）。
+    /// 重试离线队列：逐条处理，先试已知 P2P 对端，失败再试 relay。
+    /// 消息在确认送达前始终留在队列（及磁盘）中，崩溃后不会永久丢失。
     pub async fn flush_pending(&self) -> usize {
-        let items: Vec<MeshMessage> = {
-            let mut q = self.pending.write();
-            q.drain(..).collect()
-        };
+        let total = self.pending.read().len();
         let mut sent = 0;
-        for msg in items {
-            let relays = self.relays.read().clone();
+        for _ in 0..total {
+            // 只瞄队首，不 drain：未确认前消息仍在队列中。
+            let msg = match self.pending.read().front().cloned() {
+                Some(m) => m,
+                None => break,
+            };
             let mut delivered = false;
-            for relay in &relays {
-                let event = NostrEvent::encrypted_dm(
-                    &self.identity,
-                    &msg.to,
-                    serde_json::to_string(&msg).unwrap_or_default(),
-                    msg.ts,
-                );
-                if relay.publish(&event).await.is_ok() {
+
+            // 1) P2P 优先：只尝试与接收方匹配的已知对端。
+            if let Some(addr) = self.p2p.peer_addr_for(&msg.to) {
+                if self.p2p.send(&addr, &msg).await.is_ok() {
                     delivered = true;
-                    sent += 1;
-                    break;
                 }
             }
+            // 2) relay 备用。
+            if !delivered {
+                let relays = self.relays.read().clone();
+                for relay in &relays {
+                    let event = NostrEvent::encrypted_dm(
+                        &self.identity,
+                        &msg.to,
+                        serde_json::to_string(&msg).unwrap_or_default(),
+                        msg.ts,
+                    );
+                    if relay.publish(&event).await.is_ok() {
+                        delivered = true;
+                        break;
+                    }
+                }
+            }
+
             if delivered {
-                // 重发成功：解密自己的密文存入会话，UI 才能看到这条离线补发的消息。
+                // 确认送达后才出队并落盘。
+                {
+                    let mut q = self.pending.write();
+                    if q.front().map(|m| m.id.as_str()) == Some(msg.id.as_str()) {
+                        q.pop_front();
+                    }
+                }
+                self.persist();
+                // 解密自己的密文存入会话，UI 才能看到这条离线补发的消息。
                 if let Ok(shared) = shared_secret(&self.identity, &msg.to) {
                     if let Ok(plaintext) = decrypt_body(&shared, &msg.body) {
                         self.record_outgoing(&msg, &plaintext);
                     }
                 }
+                sent += 1;
             } else {
-                // 仍不可达：重新入队（用本条的 delivered 判定，不能用累计 sent）。
-                self.pending.write().push_back(msg);
+                // 仍不可达：保留在队列中并落盘。
+                self.persist();
             }
         }
         sent

@@ -223,6 +223,9 @@ enum UnifychatAction {
         /// 确认导入（跳过交互，适合脚本）
         #[arg(long)]
         yes: bool,
+        /// 预览时记录的文件内容哈希；提供则在写入前校验文件未被替换（防 TOCTOU）
+        #[arg(long)]
+        expect_hash: Option<String>,
     },
     Sync {
         source: String,
@@ -557,6 +560,7 @@ fn run() -> pexus_types::Result<()> {
                 path,
                 dry_run,
                 yes,
+                expect_hash,
             } => {
                 let src = ChatSource::parse(&source)
                     .ok_or_else(|| pexus_types::PexusError::Config("未知来源".into()))?;
@@ -581,9 +585,17 @@ fn run() -> pexus_types::Result<()> {
                     if !yes {
                         println!("\n确认导入请加 --yes；仅查看预览无需改动。");
                     }
+                    // 输出内容哈希：确认时可用 --expect-hash 绑定，防止预览后文件被替换。
+                    match pexus_unifychat::UnifyChat::file_content_hash(&path) {
+                        Ok(h) => println!("  内容哈希    : {h}（确认时可加 --expect-hash {h}）"),
+                        Err(_) => {}
+                    }
                     println!("\n{}", serde_json::to_string_pretty(&preview).unwrap());
                 } else {
-                    let p = rt.unifychat.import(src, &path, false, true)?;
+                    let p = match &expect_hash {
+                        Some(h) => rt.unifychat.import_verified(src, &path, false, true, h)?,
+                        None => rt.unifychat.import(src, &path, false, true)?,
+                    };
                     println!(
                         "导入完成 · {}：{} 会话 / {} 消息",
                         p.path, p.conversation_count, p.message_count

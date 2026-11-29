@@ -284,7 +284,7 @@ impl PexusRuntime {
             forge,
             unifychat,
             remote,
-            mesh,
+            mesh: mesh.clone(),
             key_provider,
             executors: RwLock::new(BTreeMap::new()),
             sessions: RwLock::new(BTreeSet::new()),
@@ -295,6 +295,43 @@ impl PexusRuntime {
         core.set_approval(Arc::new(RejectApproval));
         runtime.install_builtin_tools()?;
         runtime.install_builtin_benchmarks();
+        // 移动端走 mcp http/stdio，运行时是同步构造的；在专属线程上常驻一个
+        // tokio runtime 启动 mesh，使 P2P 监听与 Nostr 订阅真正在后台运行。
+        // 独立线程也避免在调用方已有 runtime 时嵌套 block_on 触发 panic。
+        let (mesh_started_tx, mesh_started_rx) = std::sync::mpsc::channel();
+        let mesh_for_start = mesh.clone();
+        let spawned = std::thread::Builder::new()
+            .name("pexus-mesh".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = mesh_started_tx.send(Err(format!("runtime 构建失败: {e}")));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    if let Err(e) = mesh_for_start.start().await {
+                        let _ = mesh_started_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                    let _ = mesh_started_tx.send(Ok(()));
+                    // 保持 runtime 存活，后台 accept / 订阅任务才能持续运行。
+                    std::future::pending::<()>().await;
+                });
+            });
+        match spawned {
+            Ok(_) => match mesh_started_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => eprintln!("[pexus] mesh 启动失败: {e}"),
+                Err(_) => eprintln!("[pexus] mesh 启动线程提前退出"),
+            },
+            Err(e) => eprintln!("[pexus] mesh 启动线程创建失败: {e}"),
+        }
+
         Ok(runtime)
     }
 
@@ -349,7 +386,7 @@ impl PexusRuntime {
                 .get("path")
                 .and_then(|p| p.as_str())
                 .ok_or_else(|| PexusError::Contract("缺少 path".into()))?;
-            let full = rt.config.directories.expand(path)?;
+            let full = resolve_workspace_path(rt, path)?;
             let content = std::fs::read_to_string(&full)
                 .map_err(|e| PexusError::Io(format!("读取失败: {e}")))?;
             Ok(serde_json::json!({"path": full.to_string_lossy(), "content": content}))
@@ -604,6 +641,39 @@ impl ApprovalChannel for RejectApproval {
     }
 }
 
+/// 把工具实参路径限制在 workspace_root 内。
+///
+/// `DirectoryMap::expand` 只做字符串替换，`../`、绝对路径与符号链接都会逃逸。
+/// 这里解析真实路径（`canonicalize` 会解开符号链接）后按路径分量比较前缀；
+/// 目标尚不存在时用已解析的父目录拼接文件名再校验。
+fn resolve_workspace_path(rt: &PexusRuntime, path: &str) -> Result<std::path::PathBuf> {
+    let expanded = rt.config.directories.expand(path)?;
+    let root = rt
+        .config
+        .directories
+        .get(pexus_types::config::DirSymbol::WorkspaceRoot)?;
+    let root = std::fs::canonicalize(root)
+        .map_err(|e| PexusError::Policy(format!("工作区根目录不可解析: {e}")))?;
+    let resolved = match std::fs::canonicalize(&expanded) {
+        Ok(p) => p,
+        Err(_) => {
+            let parent = expanded
+                .parent()
+                .ok_or_else(|| PexusError::Policy(format!("无效路径: {path}")))?;
+            let parent = std::fs::canonicalize(parent)
+                .map_err(|_| PexusError::Policy(format!("路径不存在或父目录不可解析: {path}")))?;
+            let name = expanded
+                .file_name()
+                .ok_or_else(|| PexusError::Policy(format!("无效路径: {path}")))?;
+            parent.join(name)
+        }
+    };
+    if !resolved.starts_with(&root) {
+        return Err(PexusError::Policy(format!("路径越出工作区: {path}")));
+    }
+    Ok(resolved)
+}
+
 impl RpcHandler for PexusRuntime {
     fn list_tools(&self, mode: Mode, session: &str) -> Vec<ToolDescriptor> {
         self.core.catalog.visible_tools(session, mode)
@@ -628,6 +698,14 @@ impl RpcHandler for PexusRuntime {
     }
     fn set_mode(&self, session: &str, mode: Mode, confirm: bool) -> Result<()> {
         self.core.switch_mode(session, mode, confirm)
+    }
+    fn halt(&self, reason: &str) -> serde_json::Value {
+        // 走运行时全局急停（内部调用 core.halt + remote.halt），
+        // 使 RPC 层的 call_tool 与 system/status 看到一致的 halted 状态。
+        match PexusRuntime::halt(self, reason) {
+            Ok(()) => serde_json::json!({"ok": true}),
+            Err(e) => serde_json::json!({"ok": false, "error": e.to_string()}),
+        }
     }
     fn current_mode(&self, session: &str) -> Mode {
         self.core.mode(session)
@@ -890,6 +968,97 @@ mod tests {
             )
             .unwrap();
         assert!(!r.ok);
+    }
+
+    /// 回归 [High] fs.read 路径逃逸：绝对路径与 ../ 突破 workspace_root 必须被拒绝。
+    #[test]
+    fn fs_read_rejects_path_escape() {
+        let rt = PexusRuntime::new(cfg()).unwrap();
+        rt.init_session("s").unwrap();
+        let ctx = CausationContext::root("s", Mode::Standard);
+        for path in [
+            "/etc/passwd".to_string(),
+            "${workspace_root}/../../escape.txt".to_string(),
+        ] {
+            let r = rt
+                .call_tool(
+                    "fs.read",
+                    serde_json::json!({"path": path}),
+                    &ctx,
+                    Mode::Standard,
+                )
+                .unwrap();
+            assert!(!r.ok, "越界路径不应读取成功: {path}");
+            assert!(
+                r.error.unwrap_or_default().contains("策略"),
+                "越界路径应返回策略拒绝"
+            );
+        }
+    }
+
+    #[test]
+    fn fs_read_allows_workspace_file() {
+        let rt = PexusRuntime::new(cfg()).unwrap();
+        rt.init_session("s").unwrap();
+        let root = rt
+            .config
+            .directories
+            .get(pexus_types::config::DirSymbol::WorkspaceRoot)
+            .unwrap();
+        std::fs::create_dir_all(root).unwrap();
+        std::fs::write(root.join("ok.txt"), "workspace-content").unwrap();
+        let ctx = CausationContext::root("s", Mode::Standard);
+        let r = rt
+            .call_tool(
+                "fs.read",
+                serde_json::json!({"path": "${workspace_root}/ok.txt"}),
+                &ctx,
+                Mode::Standard,
+            )
+            .unwrap();
+        assert!(r.ok, "workspace 内文件应可读: {:?}", r.error);
+        assert_eq!(r.content["content"], "workspace-content");
+    }
+
+    /// 回归 [P0]：移动端 mcp http 入口的 mesh 节点必须自动进入 P2P 监听。
+    #[test]
+    fn mesh_starts_with_runtime() {
+        let rt = PexusRuntime::new(cfg()).unwrap();
+        let mut addr = String::new();
+        for _ in 0..50 {
+            addr = rt.mesh.listen_addr();
+            if !addr.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(!addr.is_empty(), "构造后 mesh 应有 P2P 监听地址");
+    }
+
+    /// 回归 [High]：RPC 收到 pexus/halt 后运行时必须真正急停，
+    /// 后续 tools/call 拒绝执行，system/status 报告 halted:true。
+    #[test]
+    fn rpc_halt_links_runtime_state() {
+        let rt = PexusRuntime::new(cfg()).unwrap();
+        rt.init_session("s").unwrap();
+        let bridge = pexus_bridge::Bridge::new(rt.clone(), None);
+        let halted = bridge.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"pexus/halt","params":{"reason":"rpc"}
+        }));
+        assert_eq!(halted["result"]["halted"], true);
+        assert!(rt.is_halted(), "RPC halt 必须联动 runtime 核心");
+        let ctx = CausationContext::root("s", Mode::Standard);
+        let call = RpcHandler::call_tool(
+            &*rt,
+            "echo",
+            serde_json::json!({"text":"x"}),
+            &ctx,
+            Mode::Standard,
+        );
+        assert!(call.is_err(), "急停后 tools/call 必须被拒绝");
+        let status =
+            bridge.handle(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"system/status"}));
+        assert_eq!(status["result"]["halted"], true);
     }
 
     #[test]

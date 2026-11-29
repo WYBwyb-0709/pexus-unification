@@ -44,8 +44,25 @@ impl P2pNode {
         &self.identity
     }
 
+    /// 已知对端的 P2P 地址（供离线队列重试与 status 展示）。
     pub fn known_peers(&self) -> Vec<String> {
-        self.peers.read().iter().map(|(p, _)| p.clone()).collect()
+        self.peers
+            .read()
+            .iter()
+            .map(|(_, addr)| addr.clone())
+            .collect()
+    }
+
+    /// 按对端公钥查其已知地址，用于只向消息接收方补发。
+    pub fn peer_addr_for(&self, pubkey: &str) -> Option<String> {
+        if pubkey == "*" {
+            return None;
+        }
+        self.peers
+            .read()
+            .iter()
+            .find(|(p, _)| p == pubkey)
+            .map(|(_, addr)| addr.clone())
     }
 
     fn already_seen(&self, id: &str) -> bool {
@@ -107,7 +124,7 @@ impl P2pNode {
         F: Fn(MeshMessage) + Send + Sync + 'static,
     {
         // 入站握手：等待对方 Hello（读操作在独立任务内，整体由连接生命周期约束）。
-        let hello = read_frame(&mut stream).await?;
+        let hello = read_frame_timeout(&mut stream, FRAME_TIMEOUT).await?;
         let peer_pub = match hello {
             WireFrame::Hello { pubkey } => {
                 // 基本格式校验：33 字节压缩公钥 hex。
@@ -130,7 +147,7 @@ impl P2pNode {
 
         // 逐帧收消息。
         loop {
-            let frame = match read_frame(&mut stream).await {
+            let frame = match read_frame_timeout(&mut stream, FRAME_TIMEOUT).await {
                 Ok(f) => f,
                 Err(PexusError::Io(_)) | Err(PexusError::Config(_)) => break,
                 Err(e) => return Err(e),
@@ -176,7 +193,7 @@ impl P2pNode {
             },
         )
         .await?;
-        let hello = read_frame(&mut stream).await?;
+        let hello = read_frame_timeout(&mut stream, FRAME_TIMEOUT).await?;
         let peer_pub = match hello {
             WireFrame::Hello { pubkey } => {
                 if hex::decode(&pubkey).map(|b| b.len()) != Ok(33) {
@@ -192,7 +209,7 @@ impl P2pNode {
         self.peers.write().push((peer_pub, peer_addr.to_string()));
 
         write_frame(&mut stream, &WireFrame::Message(msg.clone())).await?;
-        match read_frame(&mut stream).await? {
+        match read_frame_timeout(&mut stream, FRAME_TIMEOUT).await? {
             WireFrame::Ack { id } if id == msg.id => Ok(()),
             _ => Err(PexusError::Policy("对端未确认消息".into())),
         }
@@ -226,6 +243,15 @@ async fn write_frame(stream: &mut TcpStream, frame: &WireFrame) -> Result<()> {
         .flush()
         .await
         .map_err(|e| PexusError::Io(e.to_string()))
+}
+
+/// 单次帧读取超时；对端只发长度头后静默时不会永久挂起。
+const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+
+async fn read_frame_timeout(stream: &mut TcpStream, timeout: Duration) -> Result<WireFrame> {
+    tokio::time::timeout(timeout, read_frame(stream))
+        .await
+        .map_err(|_| PexusError::Io("P2P 帧读取超时".into()))?
 }
 
 async fn read_frame(stream: &mut TcpStream) -> Result<WireFrame> {
@@ -281,5 +307,29 @@ mod tests {
         let mut msg = MeshMessage::new(&b, a.public_hex(), "original".into(), false, Channel::P2p);
         msg.body = "tampered".into();
         assert!(msg.verify().is_err());
+    }
+
+    /// 问题 8：对端只发长度头后静默，帧读取必须在超时内返回而不是永久挂起。
+    #[tokio::test]
+    async fn frame_read_times_out_on_silent_peer() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let _ = stream.write_all(&100u32.to_be_bytes()).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        });
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let started = std::time::Instant::now();
+        let err = read_frame_timeout(&mut stream, Duration::from_millis(150))
+            .await
+            .err()
+            .expect("静默对端应触发超时");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "帧读取不能无限挂起"
+        );
+        assert!(matches!(err, PexusError::Io(_)));
     }
 }

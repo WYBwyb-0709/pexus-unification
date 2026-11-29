@@ -4,7 +4,10 @@
   'use strict';
 
   const SAMPLE_MS = 30_000;
-  const LONG_TASK_MS = 16;
+  // longtask 条目浏览器下限就是 50ms；用 16ms 计数毫无意义，统一按 50ms 计。
+  const LONG_TASK_MS = 50;
+  // 掉帧阈值对齐预算 fps_min=55：1000/55≈18.18ms，而非 20ms（50fps）。
+  const FRAME_BUDGET_MS = 1000 / 55;
 
   const Perf = {
     wasmInstantiateMs: 0,
@@ -15,17 +18,22 @@
     raf: null,
     startedAt: 0,
     lastFrame: 0,
+    elapsedMs: 0, // 实际有效采样时长（切后台暂停，不计入）
+    paused: false,
 
     markWasmInstantiate(ms) {
       this.wasmInstantiateMs = ms;
     },
 
-    start() {
-      if (this.raf !== null) return;
-      this.frames = [];
-      this.frameDrops = 0;
-      this.startedAt = performance.now();
-      this.lastFrame = this.startedAt;
+    stopObserver() {
+      if (this.taskObserver) {
+        this.taskObserver.disconnect();
+        this.taskObserver = null;
+      }
+    },
+
+    observeTasks() {
+      if (this.taskObserver) return;
       try {
         this.taskObserver = new PerformanceObserver((list) => {
           for (const entry of list.getEntries()) {
@@ -35,19 +43,41 @@
         this.taskObserver.observe({ entryTypes: ['longtask'] });
       } catch (_) {
         // 浏览器不支持 longtask 观察时降级为不计。
+        this.taskObserver = null;
       }
-      const tick = (now) => {
-        const delta = now - this.lastFrame;
-        this.lastFrame = now;
-        this.frames.push(delta);
-        if (delta > 20) this.frameDrops += 1; // 低于 50fps 视为掉帧
-        if (now - this.startedAt < SAMPLE_MS) {
-          this.raf = requestAnimationFrame(tick);
-        } else {
-          this.raf = null;
-          if (this.taskObserver) this.taskObserver.disconnect();
-        }
-      };
+    },
+
+    start() {
+      // 二次采样：先停上一轮，再清空所有累积计数，杜绝跨轮累加误判。
+      if (this.raf !== null) cancelAnimationFrame(this.raf);
+      this.raf = null;
+      this.stopObserver();
+      this.frames = [];
+      this.frameDrops = 0;
+      this.longTasks = 0;
+      this.wasmInstantiateMs = 0;
+      this.elapsedMs = 0;
+      this.paused = false;
+      this.startedAt = performance.now();
+      this.lastFrame = this.startedAt;
+      this.observeTasks();
+      this.raf = requestAnimationFrame(tick);
+    },
+
+    pause() {
+      if (!this.startedAt) return;
+      if (this.raf !== null) cancelAnimationFrame(this.raf);
+      this.raf = null;
+      this.stopObserver();
+      this.paused = true;
+    },
+
+    resume() {
+      // 恢复时重置计时基准，避免后台停顿产生巨型 delta 被当成掉帧。
+      if (!this.startedAt || !this.paused || this.elapsedMs >= SAMPLE_MS) return;
+      this.paused = false;
+      this.lastFrame = performance.now();
+      this.observeTasks();
       this.raf = requestAnimationFrame(tick);
     },
 
@@ -58,7 +88,9 @@
       const fps = avg > 0 ? 1000 / avg : 0;
       const dropRate = frames.length ? this.frameDrops / frames.length : 0;
       return {
-        sample_ms: SAMPLE_MS,
+        sample_ms: SAMPLE_MS, // 目标采样时长（保留原字段语义，向后兼容）
+        actual_sample_ms: Number(this.elapsedMs.toFixed(1)), // 实际有效采样时长
+        complete: this.elapsedMs >= SAMPLE_MS, // 采样时长达标才算完整报告
         frames: frames.length,
         fps: Number(fps.toFixed(1)),
         frame_p95_ms: Number(p95.toFixed(2)),
@@ -70,6 +102,7 @@
           drop_rate_max: 0.05,
           long_task_ms_max: LONG_TASK_MS,
           wasm_instantiate_ms_max: 30,
+          frame_budget_ms: Number(FRAME_BUDGET_MS.toFixed(2)),
         },
         pass: {
           fps: fps >= 55,
@@ -80,6 +113,26 @@
       };
     },
   };
+
+  // 抽成模块级 arrow，规避 requestAnimationFrame 回调的 this 丢失。
+  const tick = (now) => {
+    const delta = now - Perf.lastFrame;
+    Perf.lastFrame = now;
+    Perf.frames.push(delta);
+    Perf.elapsedMs += delta;
+    if (delta > FRAME_BUDGET_MS) Perf.frameDrops += 1;
+    if (Perf.elapsedMs >= SAMPLE_MS) {
+      Perf.raf = null;
+      Perf.stopObserver();
+    } else {
+      Perf.raf = requestAnimationFrame(tick);
+    }
+  };
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) Perf.pause();
+    else Perf.resume();
+  });
 
   global.PexusPerf = Perf;
 })(window);

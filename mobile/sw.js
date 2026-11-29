@@ -24,11 +24,33 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   // RPC 请求不缓存，始终走网络。
   if (e.request.method !== 'GET' || e.request.url.includes('/mcp')) return;
+  const req = e.request;
+  const pathname = new URL(req.url).pathname;
+  // 导航与 JS/CSS 必须拿到最新版本：cache-first 会让同版本下发的新文件永久命中旧缓存。
+  const networkFirst = req.mode === 'navigate' || /\.(?:js|css)$/.test(pathname);
+
+  if (networkFirst) {
+    e.respondWith(
+      fetch(req).then((res) => {
+        if (res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE).then((c) => c.put(req, copy));
+        }
+        return res;
+      }).catch(() => caches.match(req).then((cached) =>
+        // 导航离线时退回已缓存的入口页，保证界面仍可打开。
+        cached || (req.mode === 'navigate' ? caches.match('./index.html') : undefined)
+      ))
+    );
+    return;
+  }
+
+  // 其余静态资源保持 cache-first。
   e.respondWith(
-    caches.match(e.request).then((cached) => cached || fetch(e.request).then((res) => {
+    caches.match(req).then((cached) => cached || fetch(req).then((res) => {
       if (res.ok) {
         const copy = res.clone();
-        caches.open(CACHE).then((c) => c.put(e.request, copy));
+        caches.open(CACHE).then((c) => c.put(req, copy));
       }
       return res;
     }).catch(() => cached))

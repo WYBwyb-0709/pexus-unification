@@ -21,8 +21,11 @@
   let peerAddr = {}; // peer hex -> p2p addr
   let lastReport = null;
 
-  async function rpc(method, params) {
+  // failFast=true 时把错误抛给调用方（用于发送，直接拿到本次错误文本）。
+  async function rpc(method, params, failFast) {
     const id = ++seq;
+    let result = null;
+    let error = null;
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -32,12 +35,23 @@
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const json = await res.json();
       if (json.error) throw new Error(json.error.message || 'rpc error');
-      online = true;
-      return json.result || {};
+      const r = json.result || {};
+      // 后端业务失败（如 mesh/send 非法 npub）放在 result.isError 里，不是顶层 error。
+      // 文本已在后端说明真实情况（含"已入离线队列"），原样透出最准确。
+      if (r.isError) {
+        const parts = Array.isArray(r.content) ? r.content : [];
+        error = new Error(parts.map((c) => c && c.text).filter(Boolean).join(' ') || t('toast.send_failed'));
+        online = true; // 后端可达，只是本次业务失败
+      } else {
+        result = r;
+        online = true;
+      }
     } catch (e) {
+      error = e;
       online = false;
-      return null;
     }
+    if (error && failFast) throw error;
+    return result;
   }
 
   function setStatus(text, kind) {
@@ -83,7 +97,13 @@
     $('about-backend').textContent = endpoint;
   }
 
+  let convSignature = null;
   function renderConversations() {
+    // 轮询每 5s 触发；列表没变就不碰 DOM，更不要弹 toast 覆盖发送回执。
+    const sig = I18n.lang + '|' + convs.map((c) =>
+      [c.peer, c.last_ts, c.count, c.last_preview].join('|')).join(';');
+    if (sig === convSignature) return;
+    convSignature = sig;
     const list = $('conv-list');
     if (!convs.length) {
       list.innerHTML = '<p class="empty">' + esc(t('empty.conversations')) + '</p>';
@@ -103,7 +123,6 @@
     list.querySelectorAll('.conv').forEach((btn) => {
       btn.addEventListener('click', () => openThread(btn.dataset.peer));
     });
-    toast(t('toast.loaded', convs.length));
   }
 
   async function openThread(peer) {
@@ -112,7 +131,7 @@
     $('pane-thread').hidden = false;
     $('thread-peer').textContent = shortKey(peer);
     $('thread-peer-sub').textContent = peerAddr[peer] ? t('channel.p2p') : t('channel.nostr');
-    await renderMessages();
+    await renderMessages(true);
   }
 
   function closeThread() {
@@ -121,8 +140,10 @@
     $('pane-list').hidden = false;
   }
 
-  async function renderMessages() {
+  async function renderMessages(forceScroll) {
     const box = $('messages');
+    // 轮询刷新时若用户正在往上翻，不要把他拽回底部；距离底部一屏内才自动跟随。
+    const nearBottom = forceScroll === true || box.scrollHeight - box.scrollTop - box.clientHeight < 60;
     const result = await rpc('mesh/messages', { peer: activePeer });
     const msgs = (result && result.messages) || [];
     if (!msgs.length) {
@@ -139,22 +160,34 @@
         '<div class="msg__meta">' + esc(who) + ' · ' + esc(ch) + ' · ' + esc(time) + '</div>' +
         '<div class="msg__bubble">' + esc(m.body) + '</div></div>';
     }).join('');
-    box.scrollTop = box.scrollHeight;
+    if (nearBottom) box.scrollTop = box.scrollHeight;
   }
 
-  async function sendMessage(text) {
-    const result = await rpc('mesh/send', {
-      to: activePeer,
-      text,
-      peer_addr: peerAddr[activePeer] || undefined,
-    });
-    if (result && result.report) {
+  async function sendMessage(text, input) {
+    let result;
+    try {
+      result = await rpc('mesh/send', {
+        to: activePeer,
+        text,
+        peer_addr: peerAddr[activePeer] || undefined,
+      }, true);
+    } catch (e) {
+      // 失败：草稿写回，绝不谎报"已发送/已入队"；如实显示后端错误文本。
+      if (input) input.value = text;
+      toast(e.message || t('toast.send_failed'), 'error');
+      await renderMessages();
+      refreshStatus();
+      return;
+    }
+    if (result.report) {
       lastReport = result.report;
       toast(t('toast.sent', t('channel.' + result.report.channel)));
     } else {
-      toast(t('toast.queued'), 'warn');
+      // 后端 Ok 必带 report；无 report 属异常，按失败处理并保留草稿。
+      if (input) input.value = text;
+      toast(t('toast.send_failed'), 'warn');
     }
-    await renderMessages();
+    await renderMessages(true);
     refreshStatus();
   }
 
@@ -222,6 +255,7 @@
     renderIdentity();
     renderConversations();
     refreshStatus();
+    if (activePeer) await renderMessages();
   }
 
   function bind() {
@@ -252,7 +286,7 @@
       const text = input.value.trim();
       if (!text || !activePeer) return;
       input.value = '';
-      sendMessage(text);
+      sendMessage(text, input);
     });
     $('relay-form').addEventListener('submit', async (e) => {
       e.preventDefault();

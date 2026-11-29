@@ -48,7 +48,9 @@ pub fn redact_text(input: &str) -> (String, Vec<String>) {
         found.push("token".to_string());
     }
     // api_key=... 键值对。
-    if replace_all(&mut out, find_api_key, "api_key=[REDACTED]") {
+    // [v0.3.0 #L1] 替换串不得包含 find_api_key 的 marker（api_key= / api_key: 等），
+    // 否则 replace_all 会反复命中自己刚写入的替换串，空转 10000 次且后续匹配全部泄露。
+    if replace_all(&mut out, find_api_key, "[REDACTED_KEY]") {
         found.push("api_key".to_string());
     }
     (out, found)
@@ -373,6 +375,33 @@ impl UnifyChat {
         }
     }
 
+    /// 计算文件内容哈希（preview 时记录，import 时校验，消除 TOCTOU）。
+    pub fn file_content_hash(path: &Path) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(path)
+            .map_err(|e| PexusError::Io(format!("读取 {} 失败: {e}", path.display())))?;
+        Ok(hex::encode(Sha256::digest(&bytes)))
+    }
+
+    /// 带内容绑定的导入：文件哈希与 preview 时不一致则拒绝，防止确认后内容被替换。
+    /// [v0.3.0 #M1] 保留原 `import` 供不受信任场景之外的调用，CLI 确认流程必须走本方法。
+    pub fn import_verified(
+        &self,
+        source: ChatSource,
+        path: &Path,
+        dry_run: bool,
+        confirmed: bool,
+        expected_hash: &str,
+    ) -> Result<ImportPreview> {
+        let actual = Self::file_content_hash(path)?;
+        if actual != expected_hash {
+            return Err(PexusError::Policy(format!(
+                "文件在预览后已被修改（预览哈希 {expected_hash}，当前 {actual}），请重新预览确认"
+            )));
+        }
+        self.import(source, path, dry_run, confirmed)
+    }
+
     /// 导入：解析、规范化、去重、脱敏、索引、写 Ledger。
     pub fn import(
         &self,
@@ -538,6 +567,11 @@ fn parse_path_compat(path: &Path, source: ChatSource) -> Result<Vec<ImportedConv
                 .get("title")
                 .and_then(|t| t.as_str())
                 .map(|t| t.to_string()),
+            project_name: v
+                .get("project_name")
+                .or_else(|| v.get("projectName"))
+                .and_then(|p| p.as_str())
+                .map(str::to_string),
             created_at: v.get("created_at").and_then(|t| t.as_i64()).unwrap_or(0),
             updated_at: v.get("updated_at").and_then(|t| t.as_i64()).unwrap_or(0),
             messages: parsed,
@@ -605,6 +639,51 @@ mod tests {
         let (text, fields) = redact_text("sk-abcdefgh1234 and sk-pqrstuvw5678");
         assert_eq!(text.matches("[TOKEN]").count(), 2);
         assert!(fields.contains(&"token".to_string()));
+    }
+
+    /// 回归 [v0.3.0 #L1]：api_key= 键值对替换串若仍含 marker，
+    /// replace_all 会卡在第一个匹配反复替换，导致后续 api_key 全部原样泄露。
+    #[test]
+    fn redaction_replaces_all_api_key_pairs() {
+        let (text, fields) =
+            redact_text("cfg api_key=SECRET_ONE_123456 and api_key: SECRET_TWO_789012 end");
+        assert!(
+            !text.contains("SECRET_ONE_123456"),
+            "第一个 api_key 未脱敏: {text}"
+        );
+        assert!(
+            !text.contains("SECRET_TWO_789012"),
+            "第二个 api_key 泄露: {text}"
+        );
+        assert!(fields.contains(&"api_key".to_string()));
+    }
+
+    /// 回归 [v0.3.0 #M1]：preview 后文件被替换，import 必须拒绝，
+    /// 否则用户确认的是 A 内容，实际导入的却是 B 内容。
+    #[test]
+    fn import_verified_rejects_file_changed_after_preview() {
+        let dir = std::env::temp_dir().join(format!("px-chat-verify-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trae_export.jsonl");
+        let a = serde_json::json!({
+            "source": "trae", "source_id": "s1", "title": "A",
+            "messages": [{"role": "user", "content": "content A", "timestamp": 123}],
+        });
+        std::fs::write(&path, format!("{}\n", a)).unwrap();
+        let svc = UnifyChat::new();
+        let hash_at_preview = UnifyChat::file_content_hash(&path).unwrap();
+        let _preview = svc.preview(ChatSource::Trae, &path).unwrap();
+
+        // 预览后文件被替换为 B。
+        let b = serde_json::json!({
+            "source": "trae", "source_id": "s2", "title": "B",
+            "messages": [{"role": "user", "content": "content B", "timestamp": 456}],
+        });
+        std::fs::write(&path, format!("{}\n", b)).unwrap();
+
+        let result = svc.import_verified(ChatSource::Trae, &path, false, true, &hash_at_preview);
+        assert!(result.is_err(), "文件在预览后被替换，导入应被拒绝");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -263,9 +263,70 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 
 ## 已知差距（更新后）
 
-1. **目标机器性能实测**：冷启动、空闲内存、工具调度、Ledger 写入、帧率与合成层数量需要真实桌面/WebView 环境取数；源码侧约束与采样器均已就位。
-2. **UnifyChat 上游加密层**：公开仓库已可访问并按真实 schema 对齐导入归一化；DSH zstd 压缩包与 Trae SQLCipher 解密仍由上游 Tauri 应用负责，Pexus 不复制其密钥提取逻辑（见 18.19 说明）。
+1. **目标机器性能实测**：冷启动、空闲内存、工具调度、Ledger 写入、帧率与合成层数量需要真实桌面/WebView 环境取数；源码侧约束与采样器均已就位。v0.3.0 已补大文件解析峰值内存实测（20MB JSONL 增量 2.4MB，外推 100MB 约 120MB，低于 128MB 预算），但桌面/WebView 帧率仍需在目标机取数。
+2. **UnifyChat 上游加密层**：公开仓库已可访问并按真实 schema 对齐导入归一化；DSH zstd 压缩包与 Trae SQLCipher 解密仍由上游 Tauri 应用负责，Pexus 不复制其密钥提取逻辑（见 18.19 说明）。v0.3.0 支持导入已解密的 memento JSON，但不引入 SQLCipher 依赖。
 3. **无图形会话验证**：Tray 与原生渲染已编译并通过逻辑测试，但无法在无显示服务器的沙箱中做交互演示；运行时会优雅降级。
 4. **GPT-OSS 120B 真实推理**：该模型在 Pollinations 目录内为 community 付费模型，当前 key 余额不足（HTTP 200 软失败）。代码路径已用真实欠费响应验证失败分类，但**成功推理路径需用已充值的 key 复测**。20B 与 Agnes 2.5 Flash 的成功推理路径已完整验证。
 
 以上差距不影响 Core 契约、因果账本、PTC、反身扩展、兼容层降级、真实 SSH/QuickJS 执行内核等核心验收项。
+
+---
+
+## 18.20 v0.3.0：严格审查加固 / UnifyChat 深度对齐 / 性能 / 移动端（四线并进）
+
+本轮以四份只读审计报告（安全 / UnifyChat schema / 性能 / 移动端）为输入，共识别约 30 项真实问题，全部按「先写失败回归测试（RED）→ 最小修复（GREEN）→ 复测」推进。`scripts/verify.sh` 全绿。
+
+### A. 安全与正确性加固
+
+| 级别 | 问题 | 修复 | 回归测试 |
+| --- | --- | --- | --- |
+| High | 网络急停未联动运行时：`pexus/halt` 只置 Bridge 独立标志，已连接客户端仍可执行工具，`system/status` 报 halted:false | `RpcHandler` 新增 `halt()`，Bridge 收到 halt 转发给 handler 并调用 `core.halt()`；WS 每帧前检查 halt 拒绝执行 | WS 先 halt 再 `tools/call` 断言拒绝 |
+| High | `fs.read` 可读取工作区外任意文件：目录符号仅做字符串替换，guard 只校验权限串不校验实参路径 | 新增 `assert_path_within_workspace()`：expand 后 `canonicalize()` 解符号链接，按路径分量比对前缀；不存在路径用父目录校验 | `/etc/passwd` 与 `${workspace_root}/../../escape.txt` 断言 Err |
+| High | 私钥与聊天明文落盘 world-readable：`File::create` 按 umask 建 0644，之后才 chmod | Unix `OpenOptionsExt::mode(0o600)` 原子创建；mesh persist 加唯一 tmp + `sync_all()` 后 rename | 断言 nsec/store/temp 文件 `mode & 0o077 == 0` |
+| Medium | 预览→导入 TOCTOU：preview 与 import 各自解析，确认后文件可被替换 | 新增 `file_content_hash()` + `import_verified()`；CLI 预览打印哈希，支持 `--expect-hash` 绑定 | 预览后改写文件，import 断言 Err |
+| Medium | 目录递归跟随符号链接且无环检测 | `symlink_metadata` 跳过链接 + canonical 去重 + 深度上限 8 | 自指 symlink 断言有界返回 |
+| Medium | 收件箱去重 check-then-act 竞态 | 同一写锁内检查 + 插入 | 8 线程并发 receive 同一 msg，断言 len=1 |
+| Medium | Bridge 资源上限与读超时：HTTP 头/WS 帧无长度上限，空闲连接占用线程池 | 头 8KB / body 1MB / WS 帧 1MB 上限 + read timeout | 超长头/超长帧断言连接断开 |
+| Low | api_key 脱敏空转：替换串仍含 marker，`replace_all` 空转 10000 次且后续 key 全泄露 | 替换串改为不含 marker 的 `[REDACTED_KEY]` | 双 api_key 断言全部脱敏 |
+| Low | `verify_chain` 不校验 DB hash 列：decode 只读 payload，篡改 DB 列可绕过链校验 | `verify_chain` 先比对 DB hash 列与 payload 内 hash，再做内容重算 | 篡改 DB hash 列后断言 verify_chain=false |
+
+### B. UnifyChat 与公开上游深度对齐
+
+以 `github.com/WYBwyb-0709/unifychat` 公开 MIT 源码及其 `fixtures/` 为权威输入，8 条 golden 先全 RED 后全 GREEN：
+
+- **工具调用保留**：从 content 的 `tool_use`/`tool-call` 块生成 `tool_calls`，真实 `sess-a1` 的 `create_file` 不再丢失。
+- **role 映射对齐**：`agent/bot/model/prompt`→assistant，未知→tool（此前未知→user 导致 Trae agent 消息误标）。
+- **时间戳单位**：`normalize_epoch` 阈值与上游 `ts_to_ms` 一致（1e12）；补 `timeCreated`/`time.start`，OpenCode 旧版 session/message 分文件聚合。
+- **projectName**：`ImportedConversation` 增 `project_name`，真实 `sess-wb1` 的「商城重构」可解析。
+- **Trae memento**：`list` 容器 + `agentTaskContent.proposal` + `guideline.planItems[].thought` 抽取。
+- **边界偏差**：`ImportedConversation` 实际定义在 `pexus-types/src/external.rs`；`compute_hash` 改为逐字段增量 SHA-256，历史 hash 值会失效（重新导入即重建，源数据不丢）。SQLCipher 解密仍属上游应用边界，不引入依赖。
+
+### C. 性能实测与优化
+
+| 项 | 修复前 | 修复后 | 验证 |
+| --- | --- | --- | --- |
+| `detect_by_content` 取样 | 全文件 `read_to_string`，100MB 峰值 116MB | `BufReader::lines().take(5)` | 第 6 行非法 UTF-8 golden 证明只读前 5 行 |
+| `parse_path` 大文件 | 全量 `Vec<Value>` 驻留 + 正文二次拷贝，100MB 峰值约 670MB | 逐行流式 + `StreamAggregator` 增量聚合，无全量驻留 | 20MB/22263 条实测增量 2.4MB，外推 100MB 约 120MB < 128MB |
+
+### D. 移动端 P2P/Nostr 与 PWA
+
+| 级别 | 问题 | 修复 |
+| --- | --- | --- |
+| P0 | runtime 构造 MeshNode 后从未 `start()`，移动端收不到入站消息 | runtime 构造时起后台 tokio 线程启动监听 + channel 等待启动结果 |
+| P0 | 离线队列不持久化且 flush 先 drain，崩溃即丢消息 | pending 纳入 store，逐条 peek→送达才出队，失败保留并落盘 |
+| P0 | persist 并发写用固定 tmp 名，无锁无 sync_all | persist_lock 串行 + 唯一 tmp + 0600 + sync_all 后 rename |
+| P1 | P2P 失败后 Nostr 换新 id，Ack 丢失会重复投递 | send 只构造一个 MeshMessage，P2P/Nostr 复用同一 id |
+| P1 | P2P 帧读取无超时，半开连接永久挂起 | `read_frame_timeout()` 8s，握手/消息/Ack/serve 全套用 |
+| P1 | Nostr 订阅断线不重连、新增 relay 不订阅 | `subscribe_relay()` 常驻循环 + 5s 退避重连，add_relay 立即 spawn |
+| P1 | UI 把 `isError` 误判为「已入队」，非法输入静默丢消息 | rpc 识别 result.isError 提取后端原文，失败保留草稿 |
+| P2 | 轮询噪声 + 打开会话不刷新；PWA 缓存固定 v2 陈旧 | 会话签名比对 + activePeer 同步刷新；导航/JS/CSS network-first |
+| 中 | perf.js 采样器不重置、阈值不一致、无 visibilitychange | 全量重置 + complete 标志 + 页面隐藏暂停 + 阈值对齐预算 |
+
+**Nostr 合规边界**：`Identity` 当前用 ECDSA + 33B 压缩公钥，NIP-01 标准要求 BIP-340 Schnorr + x-only 公钥；启用需改加密依赖，本轮不引入，已在 `nostr.rs` 明确标注「私有 mesh relay 变体，不兼容标准公开 relay」。
+
+**验收**：`scripts/verify.sh` 全绿；workspace 全量测试通过（mesh 26/26、unifychat 24/24、bridge/runtime 含新增 High/Medium 回归）；`cargo fmt --all -- --check` 通过；headless Chrome 移动端断言 5/5 + 成功路径 3/3 + PWA/perf 8/8；motion 22/22 向后兼容。
+
+### E. 性能审计中「有意不优化」的项
+
+- **账本每事件 `sync_data()`**：性能审计指出 `pexus-ledger/src/lib.rs:395-413` 每事件一次 fsync。这是因果账本的 durability 契约（崩溃不丢事件），且 agent runtime 事件量级低、非高吞吐日志系统。改为批量提交会以「崩溃丢事件」为代价，故保留。SQLite 版 `sqlite_store.rs` 的 `append_batch` 已提供批量路径供离线重放等场景使用。
+- **Nostr Schnorr/x-only 公钥**：见上文边界说明，需改加密依赖，本轮不引入。
