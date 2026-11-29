@@ -20,6 +20,8 @@ pexus-forge = { workspace = true }
 pexus-compat = { workspace = true }
 pexus-unifychat = { workspace = true }
 pexus-remote = { workspace = true }
+pexus-mesh = { workspace = true }
+tokio = { workspace = true }
 pexus-bridge = { workspace = true }
 parking_lot = { workspace = true }
 serde_json = { workspace = true }

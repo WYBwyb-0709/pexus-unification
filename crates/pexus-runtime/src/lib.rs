@@ -43,6 +43,7 @@ pub struct PexusRuntime {
     pub forge: Arc<pexus_forge::Forge>,
     pub unifychat: Arc<pexus_unifychat::UnifyChat>,
     pub remote: Arc<pexus_remote::RemoteManager>,
+    pub mesh: Arc<pexus_mesh::MeshNode>,
     pub key_provider: SharedKeyProvider,
     executors: RwLock<BTreeMap<String, ToolExecutor>>,
     sessions: RwLock<BTreeSet<String>>,
@@ -197,6 +198,28 @@ impl PexusRuntime {
             )))
         };
 
+        // 移动端消息节点：身份 nsec 落盘（0600），relay 清单从 mesh/relays.json 读取。
+        // 与 UnifyChat 一样跨进程持久，CLI 一次性进程重启后 npub 保持不变。
+        let mesh_dir = config
+            .directories
+            .get(pexus_types::config::DirSymbol::CacheRoot)
+            .map(|p| p.join("mesh"))
+            .unwrap_or_else(|_| config.base_dir.join("mesh"));
+        let mesh_identity = pexus_mesh::MeshNode::load_or_create_identity(&mesh_dir.join("nsec"))?;
+        let relays: Vec<String> = std::fs::read_to_string(mesh_dir.join("relays.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let mesh = Arc::new(pexus_mesh::MeshNode::new_with_store(
+            mesh_identity,
+            pexus_mesh::MeshConfig {
+                listen_addr: "127.0.0.1:0".into(),
+                relays,
+                ..Default::default()
+            },
+            Some(mesh_dir.join("inbox.json")),
+        ));
+
         // 事件接收器：统一写账本。
         let sink: Arc<dyn Fn(RawEvent) + Send + Sync> = {
             let l = ledger.clone();
@@ -261,6 +284,7 @@ impl PexusRuntime {
             forge,
             unifychat,
             remote,
+            mesh,
             key_provider,
             executors: RwLock::new(BTreeMap::new()),
             sessions: RwLock::new(BTreeSet::new()),
@@ -694,7 +718,93 @@ impl RpcHandler for PexusRuntime {
             "ledger": self.ledger.stats(),
             "tools": self.core.catalog.visible_tools("ui", Mode::Standard).len(),
             "unifychat": self.unifychat.status(),
+            "mesh": self.mesh.status(),
         })
+    }
+
+    fn mesh_status(&self) -> serde_json::Value {
+        self.mesh.status()
+    }
+
+    fn mesh_identity(&self) -> serde_json::Value {
+        serde_json::json!({
+            "npub": self.mesh.npub(),
+            "public_hex": self.mesh.identity().public_hex(),
+            "relays": self.mesh.relay_urls(),
+        })
+    }
+
+    fn mesh_messages(&self, peer: Option<&str>) -> Vec<serde_json::Value> {
+        self.mesh
+            .messages(peer)
+            .iter()
+            .map(|m| serde_json::to_value(m).unwrap_or_default())
+            .collect()
+    }
+
+    fn mesh_send(
+        &self,
+        to: &str,
+        text: &str,
+        peer_addr: Option<&str>,
+    ) -> pexus_types::Result<serde_json::Value> {
+        // RPC 是同步的，mesh.send 是异步的：在独立线程上建 current-thread runtime 执行，
+        // 避免在调用方的 runtime 里嵌套 block_on 造成 panic。
+        let mesh = self.mesh.clone();
+        let to = to.to_string();
+        let text = text.to_string();
+        let addr = peer_addr.map(|s| s.to_string());
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| pexus_types::PexusError::Io(format!("mesh runtime 构建失败: {e}")))?;
+            rt.block_on(mesh.send(&to, &text, addr.as_deref()))
+        });
+        match handle.join() {
+            Ok(Ok(report)) => serde_json::to_value(report)
+                .map_err(|e| pexus_types::PexusError::Config(format!("结果序列化失败: {e}"))),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(pexus_types::PexusError::Io("mesh 发送线程崩溃".into())),
+        }
+    }
+
+    fn mesh_flush(&self) -> pexus_types::Result<usize> {
+        let mesh = self.mesh.clone();
+        let handle = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| pexus_types::PexusError::Io(format!("mesh runtime 构建失败: {e}")))?;
+            Ok(rt.block_on(mesh.flush_pending()))
+        });
+        match handle.join() {
+            Ok(Ok(n)) => Ok(n),
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err(pexus_types::PexusError::Io("mesh flush 线程崩溃".into())),
+        }
+    }
+
+    fn mesh_add_relay(&self, url: &str) -> pexus_types::Result<()> {
+        if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+            return Err(pexus_types::PexusError::Config(
+                "relay 必须以 ws:// 或 wss:// 开头".into(),
+            ));
+        }
+        self.mesh.add_relay(url.to_string());
+        // 持久化 relay 清单。
+        let mesh_dir = self
+            .config
+            .directories
+            .get(pexus_types::config::DirSymbol::CacheRoot)
+            .map(|p| p.join("mesh"))
+            .unwrap_or_else(|_| self.config.base_dir.join("mesh"));
+        let _ = std::fs::create_dir_all(&mesh_dir);
+        let _ = std::fs::write(
+            mesh_dir.join("relays.json"),
+            serde_json::to_string_pretty(&self.mesh.relay_urls()).unwrap_or_default(),
+        );
+        Ok(())
     }
 }
 

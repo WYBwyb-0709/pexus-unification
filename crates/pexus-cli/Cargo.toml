@@ -17,5 +17,7 @@ pexus-benchmark = { workspace = true }
 pexus-unifychat = { workspace = true }
 pexus-remote = { workspace = true }
 pexus-forge = { workspace = true }
+pexus-mesh = { workspace = true }
+tokio = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }

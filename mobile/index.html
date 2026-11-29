@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <meta name="theme-color" content="#0B0616">
+  <meta name="description" content="Pexus Mesh · P2P 优先、Nostr 备用的移动端加密消息">
+  <title>Pexus Mesh</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="stylesheet" href="../ui/styles/tokens.css">
+  <link rel="stylesheet" href="./styles/chat.css">
+</head>
+<body>
+  <div class="app">
+    <header class="app__head">
+      <div class="brand">
+        <span class="brand__mark" aria-hidden="true">◆</span>
+        <span class="brand__name" data-i18n="app.name">Pexus Mesh</span>
+      </div>
+      <div class="head-actions">
+        <button id="theme-btn" class="icon-btn" aria-label="主题" title="主题">◐</button>
+        <button id="lang-btn" class="icon-btn" aria-label="语言" title="语言">文</button>
+        <button id="settings-btn" class="icon-btn" aria-label="设置" title="设置">⚙</button>
+      </div>
+    </header>
+
+    <section id="status-bar" class="statusbar" role="status" aria-live="polite">
+      <span class="statusbar__dot" id="status-dot" aria-hidden="true"></span>
+      <span id="status-text" data-i18n="status.offline">离线 · 本地预览</span>
+      <span id="channel-badge" class="badge badge--muted" hidden></span>
+    </section>
+
+    <main class="view" id="view-chat">
+      <section id="pane-list" class="pane pane--list" aria-label="会话列表">
+        <div class="pane__head">
+          <h1 data-i18n="chat.conversations">会话</h1>
+          <button id="new-btn" class="primary-btn" data-i18n="action.new">新建</button>
+        </div>
+        <div id="identity-card" class="identity-card"></div>
+        <div id="conv-list" class="conv-list" role="list"></div>
+      </section>
+
+      <section id="pane-thread" class="pane pane--thread" hidden aria-label="聊天">
+        <div class="thread__head">
+          <button id="back-btn" class="icon-btn" aria-label="返回">←</button>
+          <div class="thread__peer">
+            <strong id="thread-peer">—</strong>
+            <span id="thread-peer-sub" class="muted"></span>
+          </div>
+          <button id="thread-menu" class="icon-btn" aria-label="详情">⋯</button>
+        </div>
+        <div id="messages" class="messages" role="log" aria-live="polite"></div>
+        <form id="composer" class="composer">
+          <input id="msg-input" type="text" autocomplete="off" data-i18n-ph="chat.placeholder" placeholder="输入消息…">
+          <button type="submit" class="send-btn" aria-label="发送">➤</button>
+        </form>
+      </section>
+    </main>
+
+    <nav class="tabbar" aria-label="导航">
+      <button class="tab is-active" data-view="chat"><span>💬</span><span data-i18n="tab.chat">消息</span></button>
+      <button class="tab" data-view="relays"><span>🌐</span><span data-i18n="tab.relays">中继</span></button>
+      <button class="tab" data-view="about"><span>ⓘ</span><span data-i18n="tab.about">关于</span></button>
+    </nav>
+
+    <section id="view-relays" class="view view--sub" hidden>
+      <div class="pane__head"><h1 data-i18n="relays.title">Nostr 中继</h1></div>
+      <p class="hint" data-i18n="relays.hint">P2P 不可达时，消息经这些中继转发（仅传输密文）。</p>
+      <div id="relay-list" class="relay-list"></div>
+      <form id="relay-form" class="relay-form">
+        <input id="relay-input" type="url" placeholder="wss://relay.example.com" data-i18n-ph="relays.input">
+        <button type="submit" class="primary-btn" data-i18n="action.add">添加</button>
+      </form>
+      <button id="flush-btn" class="ghost-btn full-btn" data-i18n="relays.flush">重试离线队列</button>
+    </section>
+
+    <section id="view-about" class="view view--sub" hidden>
+      <div class="about">
+        <h2>Pexus Mesh</h2>
+        <p data-i18n="about.desc">端到端加密的移动端消息：优先 P2P 直连，失败自动经 Nostr 中继备用。身份与 Nostr 生态互通。</p>
+        <dl>
+          <dt data-i18n="about.backend">后端</dt><dd id="about-backend">—</dd>
+          <dt data-i18n="about.npub">身份</dt><dd id="about-npub" class="mono wrap">—</dd>
+          <dt data-i18n="about.version">版本</dt><dd>v0.2.0</dd>
+        </dl>
+      </div>
+    </section>
+
+    <div id="sheet" class="sheet" hidden>
+      <div class="sheet__backdrop" data-close-sheet></div>
+      <div class="sheet__body">
+        <h2 id="sheet-title" data-i18n="new.title">开始对话</h2>
+        <label data-i18n="new.peer">对方 npub / 公钥</label>
+        <input id="new-peer" type="text" class="full-input" placeholder="npub1…">
+        <label data-i18n="new.addr">P2P 地址（可选）</label>
+        <input id="new-addr" type="text" class="full-input" placeholder="127.0.0.1:9750">
+        <p class="hint" data-i18n="new.hint">留空则直接经 Nostr 中继发送。</p>
+        <div class="sheet__actions">
+          <button class="ghost-btn" data-close-sheet data-i18n="action.cancel">取消</button>
+          <button id="new-start" class="primary-btn" data-i18n="action.start">开始</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <script src="./src/i18n-mobile.js"></script>
+  <script src="./src/chat.js"></script>
+</body>
+</html>

@@ -84,7 +84,7 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 | 去重与增量 / 脱敏 / preview 确认 / 凭证 keyring / 写 Ledger / 不自动注入上下文 | ✅ | 与上一版一致 |
 | 流式解析峰值内存 < 128MB | 🟡 | JSONL 逐行解析已实现；峰值需大文件实测 |
 
-> 说明：用户给出的 `github.com/WYBwyb-0709/unifychat` 当前返回 404（不在该账号公开仓库列表中）。因此适配器按设计基线 §15 中列出的六类来源与常见导出字段实现，未做对私有/缺失仓库的源码级镜像。若仓库恢复可访问，可在 `formats.rs` 增加针对其真实 schema 的适配器而不影响其他模块。
+> 更新：用户给出的 `github.com/WYBwyb-0709/unifychat` 已转为公开 MIT 仓库（Rust + Tauri 版）。本轮已按其真实源码对齐 `pexus-unifychat::formats`：CodeBuddy/WorkBuddy 的 `message.content` 嵌套 JSONL 与 summary 行、DSH v4 的 `session/session/title/user/message/assistant/message` 事件流、OpenCode 的 `parts`/`time.created`、Trae 与 Cloud 导出结构均有对应归一化路径，并新增两条真实结构回归测试。SQLCipher 加密库与 DSH zstd 压缩包属于上游 Tauri 应用的本地解密层，Pexus 侧保留通用 JSON/JSONL 导入边界，不复制其密钥处理逻辑。
 
 ## 18.11 Remote SSH
 
@@ -241,10 +241,30 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
   新增 `with_persistence()`，构造加载、import/sync 原子落盘（`cache/unifychat.json`），
   Runtime 生产构造自动启用。实测跨进程导入后 `conversations=1`、重复导入正确去重。
 
+## 18.19 移动端 P2P/Nostr 消息与公开 UnifyChat 对齐（v0.2.0）
+
+按用户要求新增移动端：P2P 直连优先、Nostr relay 备用、端到端加密、离线队列与 PWA 安装。
+
+| 验收项 | 状态 | 落点 |
+| --- | --- | --- |
+| secp256k1 身份与 Nostr npub/nsec（bech32） | ✅ | `pexus-mesh::identity` |
+| 签名消息 + ECDH 共享密钥 + AES-GCM 密文 | ✅ | `pexus-mesh::message`，篡改消息端到端拒绝 |
+| TCP 长度帧 P2P 直连 | ✅ | `pexus-mesh::p2p` |
+| NIP-01 EVENT/REQ 中继发布与订阅 | ✅ | `pexus-mesh::nostr`，本地 mock relay 真实验证 |
+| P2P 失败自动降级 relay、双向通道均失败入离线队列 | ✅ | `pexus-mesh::node`，`flush_pending()` 补发 |
+| 身份/收件箱/relay 清单跨进程持久化，敏感文件 0600 | ✅ | `cache/mesh/nsec`、`inbox.json`、`relays.json` |
+| CLI `mesh identity/status/conversations/messages/send/flush/add-relay/serve` | ✅ | `pexus-cli` |
+| MCP `mesh/status|identity|send|messages|add_relay|flush` | ✅ | `pexus-bridge` + `PexusRuntime` |
+| 移动端 PWA：双语、深浅主题、会话/消息、relay 管理、离线态、安装到主屏 | ✅ | `mobile/`（index.html / chat.js / i18n-mobile.js / chat.css / manifest / sw） |
+| 端到端测试 | ✅ | `pexus-mesh/tests/mesh_e2e.rs`：P2P 往返、relay 降级回放、篡改拒绝；workspace 全量测试通过 |
+| 浏览器实测 | ✅ | headless Chromium 渲染、RPC 调用、主题/语言切换、tabbar 与隐藏面板断言通过 |
+
+**公开 UnifyChat 对齐**：确认 `github.com/WYBwyb-0709/unifychat` 已公开且为 MIT（Rust + Tauri 版）。本轮没有把其 Tauri 壳与 SQLCipher 密钥层搬入 Pexus Core，而是按四类真实数据格式扩展 `pexus-unifychat::formats` 的归一化：CodeBuddy/WorkBuddy JSONL 事件流、DSH v4 事件流、OpenCode `parts`/`time.created`、Trae/Cloud 导出；并加入两条针对真实结构的回归测试。这样保留 Pexus 的「导入不进入实时因果链」边界，同时避免把第三方加密密钥逻辑变成新的攻击面。
+
 ## 已知差距（更新后）
 
 1. **目标机器性能实测**：冷启动、空闲内存、工具调度、Ledger 写入、帧率与合成层数量需要真实桌面/WebView 环境取数；源码侧约束与采样器均已就位。
-2. **UnifyChat 私有仓库**：所给 URL 404，未做其私有 schema 的源码级适配（见 18.10 说明）。
+2. **UnifyChat 上游加密层**：公开仓库已可访问并按真实 schema 对齐导入归一化；DSH zstd 压缩包与 Trae SQLCipher 解密仍由上游 Tauri 应用负责，Pexus 不复制其密钥提取逻辑（见 18.19 说明）。
 3. **无图形会话验证**：Tray 与原生渲染已编译并通过逻辑测试，但无法在无显示服务器的沙箱中做交互演示；运行时会优雅降级。
 4. **GPT-OSS 120B 真实推理**：该模型在 Pollinations 目录内为 community 付费模型，当前 key 余额不足（HTTP 200 软失败）。代码路径已用真实欠费响应验证失败分类，但**成功推理路径需用已充值的 key 复测**。20B 与 Agnes 2.5 Flash 的成功推理路径已完整验证。
 

@@ -103,8 +103,47 @@ enum Commands {
         #[command(subcommand)]
         transport: McpTransport,
     },
+    /// 移动端消息（P2P 优先，Nostr relay 备用）
+    Mesh {
+        #[command(subcommand)]
+        action: MeshAction,
+    },
     /// 急停
     Halt { reason: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum MeshAction {
+    /// 显示本节点身份（npub）
+    Identity,
+    /// 节点状态与通道统计
+    Status,
+    /// 查看会话列表
+    Conversations,
+    /// 查看消息（可选按对方公钥过滤）
+    Messages {
+        #[arg(long)]
+        peer: Option<String>,
+    },
+    /// 发送消息（P2P 地址可选；不可达自动经 relay）
+    Send {
+        /// 对方的 npub 或压缩公钥 hex
+        to: String,
+        /// 消息正文
+        text: String,
+        /// 对方 P2P 地址 host:port（可选）
+        #[arg(long)]
+        peer_addr: Option<String>,
+    },
+    /// 重试离线队列（通道恢复后补发）
+    Flush,
+    /// 添加 Nostr relay（ws:// 或 wss://）
+    AddRelay { url: String },
+    /// 启动 P2P 监听（常驻，供其他节点直连）
+    Serve {
+        #[arg(long, default_value = "127.0.0.1:9750")]
+        addr: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -604,6 +643,96 @@ fn run() -> pexus_types::Result<()> {
                 McpTransport::Http { port } => {
                     println!(" listening on 127.0.0.1:{port}");
                     bridge.serve_loopback(port)?;
+                }
+            }
+        }
+        Commands::Mesh { action } => {
+            match action {
+                MeshAction::Identity => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "npub": rt.mesh.npub(),
+                            "public_hex": rt.mesh.identity().public_hex(),
+                            "relays": rt.mesh.relay_urls(),
+                        }))
+                        .unwrap()
+                    );
+                }
+                MeshAction::Status => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rt.mesh.status()).unwrap()
+                    );
+                }
+                MeshAction::Conversations => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rt.mesh.conversations()).unwrap()
+                    );
+                }
+                MeshAction::Messages { peer } => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&rt.mesh.messages(peer.as_deref())).unwrap()
+                    );
+                }
+                MeshAction::Send {
+                    to,
+                    text,
+                    peer_addr,
+                } => {
+                    use pexus_bridge::RpcHandler;
+                    let result = rt.mesh_send(&to, &text, peer_addr.as_deref())?;
+                    println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                }
+                MeshAction::Flush => {
+                    use pexus_bridge::RpcHandler;
+                    let sent = rt.mesh_flush()?;
+                    println!("已补发 {sent} 条离线消息");
+                }
+                MeshAction::AddRelay { url } => {
+                    use pexus_bridge::RpcHandler;
+                    rt.mesh_add_relay(&url)?;
+                    println!("已添加 relay: {url}");
+                }
+                MeshAction::Serve { addr } => {
+                    // 常驻模式：在专属 tokio runtime 上启动监听，主线程 park 等待。
+                    let base = rt.config.base_dir.clone();
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .enable_all()
+                        .build()
+                        .map_err(|e| {
+                            pexus_types::PexusError::Io(format!("runtime 构建失败: {e}"))
+                        })?;
+                    let listen_addr = runtime.block_on(async move {
+                        let identity = pexus_mesh::MeshNode::load_or_create_identity(
+                            &base.join("cache/mesh/nsec"),
+                        )?;
+                        let relays: Vec<String> =
+                            std::fs::read_to_string(base.join("cache/mesh/relays.json"))
+                                .ok()
+                                .and_then(|s| serde_json::from_str(&s).ok())
+                                .unwrap_or_default();
+                        let node = std::sync::Arc::new(pexus_mesh::MeshNode::new_with_store(
+                            identity,
+                            pexus_mesh::MeshConfig {
+                                listen_addr: addr,
+                                relays,
+                                ..Default::default()
+                            },
+                            Some(base.join("cache/mesh/inbox.json")),
+                        ));
+                        node.clone().start().await?;
+                        let bound = node.listen_addr();
+                        println!("mesh 监听 {bound} npub={}", node.npub());
+                        Ok::<String, pexus_types::PexusError>(bound)
+                    })?;
+                    let _ = listen_addr;
+                    println!("按 Ctrl+C 停止");
+                    loop {
+                        std::thread::park();
+                    }
                 }
             }
         }

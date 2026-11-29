@@ -3,7 +3,7 @@
 //! 协议适配 / 会话管理 / 认证 / 因果字段传递（§3 / §11）。
 //! MCP 标准模式返回全量工具；PTC 返回核心 + 元工具；请求携带或生成 correlation_id。
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -54,6 +54,30 @@ pub trait RpcHandler: Send + Sync {
     }
     fn system_status(&self) -> serde_json::Value {
         serde_json::json!({})
+    }
+    /// 移动端 mesh 节点状态。默认实现保持向后兼容。
+    fn mesh_status(&self) -> serde_json::Value {
+        serde_json::json!({"npub": null})
+    }
+    fn mesh_send(
+        &self,
+        _to: &str,
+        _text: &str,
+        _peer_addr: Option<&str>,
+    ) -> pexus_types::Result<serde_json::Value> {
+        Err(pexus_types::PexusError::NotFound("Mesh 不可用".into()))
+    }
+    fn mesh_messages(&self, _peer: Option<&str>) -> Vec<serde_json::Value> {
+        Vec::new()
+    }
+    fn mesh_add_relay(&self, _url: &str) -> pexus_types::Result<()> {
+        Err(pexus_types::PexusError::NotFound("Mesh 不可用".into()))
+    }
+    fn mesh_identity(&self) -> serde_json::Value {
+        serde_json::json!({})
+    }
+    fn mesh_flush(&self) -> pexus_types::Result<usize> {
+        Err(pexus_types::PexusError::NotFound("Mesh 不可用".into()))
     }
 }
 
@@ -183,6 +207,34 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             "model/providers" => self.handler.model_providers(),
             "auth/status" => self.handler.auth_status(),
             "system/status" => self.handler.system_status(),
+            "mesh/status" => self.handler.mesh_status(),
+            "mesh/identity" => self.handler.mesh_identity(),
+            "mesh/flush" => match self.handler.mesh_flush() {
+                Ok(n) => serde_json::json!({"sent": n}),
+                Err(e) => serde_json::json!({"error": e.to_string()}),
+            },
+            "mesh/messages" => {
+                let peer = params.get("peer").and_then(|s| s.as_str());
+                serde_json::json!({"messages": self.handler.mesh_messages(peer)})
+            }
+            "mesh/send" => {
+                let to = params.get("to").and_then(|s| s.as_str()).unwrap_or("");
+                let text = params.get("text").and_then(|s| s.as_str()).unwrap_or("");
+                let peer_addr = params.get("peer_addr").and_then(|s| s.as_str());
+                match self.handler.mesh_send(to, text, peer_addr) {
+                    Ok(report) => serde_json::json!({"report": report}),
+                    Err(e) => serde_json::json!({"content": [
+                        {"type":"text","text":e.to_string()}
+                    ], "isError": true}),
+                }
+            }
+            "mesh/add_relay" => {
+                let url = params.get("url").and_then(|s| s.as_str()).unwrap_or("");
+                match self.handler.mesh_add_relay(url) {
+                    Ok(_) => serde_json::json!({"ok": true}),
+                    Err(e) => serde_json::json!({"error": e.to_string()}),
+                }
+            }
             "pexus/guide" => serde_json::json!({"guide": self.handler.guide(&session)}),
             "pexus/mode" => {
                 let target = params
@@ -446,11 +498,12 @@ fn write_http(stream: &mut TcpStream, status: u16, body: &str) -> Result<()> {
 }
 
 fn write_ws_handshake(stream: &mut TcpStream, key: &str) -> Result<()> {
+    use base64::Engine;
     use sha1::{Digest, Sha1};
     const GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
     let mut hasher = Sha1::new();
     hasher.update(format!("{key}{GUID}").as_bytes());
-    let accept = base64::encode(hasher.finalize());
+    let accept = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
     let resp = format!(
         "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
     );

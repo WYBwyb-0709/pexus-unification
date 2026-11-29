@@ -56,6 +56,24 @@ impl FormatAdapter for DshAdapter {
         if v.get("role").is_some() && v.get("content").is_some() && v.get("time").is_some() {
             score += 30;
         }
+        // 公开 UnifyChat 的 DSH v4 事件流：type=session / user/message / assistant/message。
+        if matches!(
+            v.get("type").and_then(|t| t.as_str()),
+            Some(
+                "session"
+                    | "session/title"
+                    | "user/message"
+                    | "assistant/message"
+                    | "prompt"
+                    | "response"
+                    | "tool"
+            )
+        ) {
+            score += 50;
+        }
+        if v.get("data").and_then(|d| d.get("content")).is_some() || v.get("cwd").is_some() {
+            score += 20;
+        }
         score
     }
     fn normalize(&self, v: &Value) -> Vec<ImportedConversation> {
@@ -111,6 +129,17 @@ impl FormatAdapter for CodebuddyAdapter {
             || deep_has_key(v, "conversationId")
         {
             score += 30;
+        }
+        // 公开 UnifyChat 的 CodeBuddy JSONL：summary 行 + 嵌套 message.content。
+        if matches!(
+            v.get("type").and_then(|t| t.as_str()),
+            Some("summary" | "user" | "assistant")
+        ) {
+            score += 20;
+        }
+        if v.get("message").and_then(|m| m.get("content")).is_some() || v.get("timestamp").is_some()
+        {
+            score += 20;
         }
         score
     }
@@ -281,9 +310,16 @@ pub fn parse_path(path: &Path, source: ChatSource) -> Result<Vec<ImportedConvers
         let content = std::fs::read_to_string(&file)
             .map_err(|e| PexusError::Io(format!("读取 {} 失败: {e}", file.display())))?;
         let values = json_values(&content)?;
-        for v in values {
-            out.extend(adapter.normalize(&v));
+        let mut file_out = Vec::new();
+        for v in &values {
+            file_out.extend(adapter.normalize(v));
         }
+        // 真实 UnifyChat 数据多为逐行事件流（CodeBuddy JSONL / DSH v4），
+        // 单条记录不足以构成会话；整文件聚合后才规范化。
+        if file_out.is_empty() {
+            file_out.extend(normalize_native_stream(&values, source, &file));
+        }
+        out.extend(file_out);
     }
     Ok(out)
 }
@@ -530,6 +566,27 @@ fn extract_content(v: &Value) -> String {
     if let Some(s) = v.as_str() {
         return s.to_string();
     }
+    // UnifyChat 真实数据中 content 本身常是内容块数组，而非带 content 字段的对象。
+    if let Some(arr) = v.as_array() {
+        let mut out = String::new();
+        for block in arr {
+            if let Some(s) = block.as_str() {
+                out.push_str(s);
+                continue;
+            }
+            let kind = first_str(block, &["type", "kind"]).unwrap_or("text");
+            if matches!(kind, "text" | "input_text" | "output_text" | "tool_result") {
+                if let Some(s) = block
+                    .get("text")
+                    .or_else(|| block.get("content"))
+                    .and_then(|x| x.as_str())
+                {
+                    out.push_str(s);
+                }
+            }
+        }
+        return out;
+    }
     if let Some(s) = v.get("content").and_then(|c| c.as_str()) {
         return s.to_string();
     }
@@ -614,6 +671,209 @@ fn normalize_epoch(n: i64) -> i64 {
     } else {
         n
     }
+}
+
+// ---------- 公开 UnifyChat 的真实数据格式 ----------
+
+/// 逐行事件流的整文件聚合：CodeBuddy/WorkBuddy JSONL 与 DSH v4 事件流都不是
+/// 单条消息导出包，必须把同一个文件的所有事件合成一个会话。
+fn normalize_native_stream(
+    values: &[Value],
+    source: ChatSource,
+    path: &Path,
+) -> Vec<ImportedConversation> {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("native")
+        .to_string();
+    match source {
+        ChatSource::Codebuddy | ChatSource::Workbuddy => codebuddy_stream(values, source, &stem),
+        ChatSource::Dsh => dsh_stream(values, &stem),
+        // OpenCode 旧版单文件 JSON 已由通用 parts 规范化覆盖。
+        _ => Vec::new(),
+    }
+}
+
+fn stream_conversation(
+    source: ChatSource,
+    source_id: &str,
+    title: Option<String>,
+    created: Option<i64>,
+    updated: Option<i64>,
+    messages: Vec<ImportedMessage>,
+) -> Vec<ImportedConversation> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    let first = messages.first().map(|m| m.timestamp);
+    let last = messages.last().map(|m| m.timestamp);
+    let mut conv = ImportedConversation {
+        id: new_id(),
+        source,
+        source_id: source_id.to_string(),
+        title,
+        created_at: created.or(first).unwrap_or(0),
+        updated_at: updated.or(last).unwrap_or(0),
+        messages,
+        hash: String::new(),
+        imported_at: 0,
+        redacted: false,
+    };
+    conv.hash = conv.compute_hash();
+    vec![conv]
+}
+
+fn stream_message(role: &str, content: &Value, timestamp: Option<i64>) -> Option<ImportedMessage> {
+    let text = extract_content(content);
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(ImportedMessage {
+        role: normalize_role(role),
+        content: text,
+        timestamp: timestamp.unwrap_or(0),
+        tool_calls: None,
+        attachments: None,
+    })
+}
+
+fn fallback_title(messages: &[ImportedMessage]) -> Option<String> {
+    messages
+        .iter()
+        .find(|m| m.role == "user")
+        .map(|m| title_from_text(&m.content, 60))
+        .filter(|s| !s.is_empty())
+}
+
+fn title_from_text(text: &str, max: usize) -> String {
+    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = flat.chars().collect();
+    if chars.len() > max {
+        format!("{}…", chars[..max].iter().collect::<String>())
+    } else {
+        flat
+    }
+}
+
+/// CodeBuddy / WorkBuddy：`~/.codebuddy/projects/<encoded>/<id>.jsonl`。
+/// summary 行给标题；消息行的正文在 `message.content`，时间戳在行级 `timestamp`。
+fn codebuddy_stream(values: &[Value], source: ChatSource, stem: &str) -> Vec<ImportedConversation> {
+    let mut title = None;
+    let mut created = None;
+    let mut updated = None;
+    let mut messages = Vec::new();
+    for v in values {
+        let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if typ == "summary" {
+            if title.is_none() {
+                title = v
+                    .get("summary")
+                    .and_then(|s| s.as_str())
+                    .map(str::to_string);
+            }
+            continue;
+        }
+        let m = v.get("message").filter(|m| m.is_object()).unwrap_or(v);
+        let role = m
+            .get("role")
+            .and_then(|r| r.as_str())
+            .or_else(|| v.get("type").and_then(|t| t.as_str()))
+            .unwrap_or("user");
+        let Some(content) = m
+            .get("content")
+            .or_else(|| m.get("text"))
+            .or_else(|| v.get("text"))
+        else {
+            continue;
+        };
+        let ts = timestamp(v, &["timestamp", "createdAt", "time", "ts"])
+            .or_else(|| timestamp(m, &["timestamp", "createdAt", "time", "ts"]));
+        if created.is_none() {
+            created = ts;
+        }
+        if ts.is_some() {
+            updated = ts;
+        }
+        if let Some(msg) = stream_message(role, content, ts) {
+            messages.push(msg);
+        }
+    }
+    let title = title.or_else(|| fallback_title(&messages));
+    stream_conversation(source, stem, title, created, updated, messages)
+}
+
+/// DSH v4：`session` / `session/title` / `user|assistant/message` 事件流，
+/// 兼容旧版扁平 `prompt` / `response` / `tool` 行。
+fn dsh_stream(values: &[Value], stem: &str) -> Vec<ImportedConversation> {
+    let mut title = None;
+    let mut created = None;
+    let mut updated = None;
+    let mut messages = Vec::new();
+    for v in values {
+        let typ = v.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match typ {
+            "session" => {
+                created = timestamp(v, &["createdAt", "created", "time"]);
+            }
+            "session/title" => {
+                if title.is_none() {
+                    title = v
+                        .get("data")
+                        .and_then(|d| d.get("title"))
+                        .and_then(|t| t.as_str())
+                        .map(str::to_string);
+                }
+            }
+            "user/message" | "assistant/message" => {
+                let d = v.get("data").unwrap_or(v);
+                // runtime context 快照不是真实对话（与公开 UnifyChat 行为一致）。
+                if typ == "user/message"
+                    && d.get("source")
+                        .and_then(|s| s.get("kind"))
+                        .and_then(|k| k.as_str())
+                        .unwrap_or("user")
+                        != "user"
+                {
+                    continue;
+                }
+                let role =
+                    d.get("role")
+                        .and_then(|r| r.as_str())
+                        .unwrap_or(if typ == "user/message" {
+                            "user"
+                        } else {
+                            "assistant"
+                        });
+                let Some(content) = d.get("content").or_else(|| d.get("text")) else {
+                    continue;
+                };
+                let ts = timestamp(v, &["time", "timestamp"]);
+                if updated.is_none() {
+                    updated = ts;
+                }
+                if let Some(msg) = stream_message(role, content, ts) {
+                    messages.push(msg);
+                }
+            }
+            "prompt" | "response" | "tool" => {
+                let Some(content) = v.get("text").or_else(|| v.get("content")) else {
+                    continue;
+                };
+                let role = match typ {
+                    "prompt" => "user",
+                    "response" => "assistant",
+                    _ => v.get("role").and_then(|r| r.as_str()).unwrap_or("tool"),
+                };
+                if let Some(msg) = stream_message(role, content, None) {
+                    messages.push(msg);
+                }
+            }
+            _ => {}
+        }
+    }
+    let title = title.or_else(|| fallback_title(&messages));
+    stream_conversation(ChatSource::Dsh, stem, title, created, updated, messages)
 }
 
 #[cfg(test)]
@@ -717,5 +977,59 @@ mod tests {
         assert_eq!(msgs[1].role, "assistant");
         assert_eq!(msgs[2].content, "done");
         assert_eq!(msgs[2].attachments.as_ref().unwrap()[0].name, "f");
+    }
+
+    /// 对齐公开 UnifyChat 的真实 CodeBuddy/WorkBuddy JSONL 结构：
+    /// summary 行 + 嵌套 message.content + ISO8601/毫秒时间戳。
+    #[test]
+    fn codebuddy_native_jsonl_event_stream() {
+        let dir = std::env::temp_dir().join(format!("px-format-native-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("codebuddy_session.jsonl");
+        write(
+            &p,
+            concat!(
+                "{\"type\":\"summary\",\"summary\":\"React 项目\"}\n",
+                "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"帮我创建项目\"},\"timestamp\":\"2026-11-15T10:00:00Z\"}\n",
+                "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"好的\"}]},\"timestamp\":1763196000000}\n",
+            ),
+        );
+        let (src, _) = detect_by_content(&p).unwrap().unwrap();
+        assert_eq!(src, ChatSource::Codebuddy);
+        let convs = parse_path(&p, src).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].title.as_deref(), Some("React 项目"));
+        assert_eq!(convs[0].messages.len(), 2);
+        assert_eq!(convs[0].messages[0].content, "帮我创建项目");
+        assert_eq!(convs[0].messages[1].content, "好的");
+        assert!(convs[0].messages[0].timestamp > 1_700_000_000_000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 对齐公开 UnifyChat 的 DSH v4 事件流：session/session/title/user/message/assistant/message。
+    #[test]
+    fn dsh_v4_native_event_stream() {
+        let dir = std::env::temp_dir().join(format!("px-format-native-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("dsh_session.jsonl");
+        write(
+            &p,
+            concat!(
+                "{\"type\":\"session\",\"cwd\":\"D:\\\\work\\\\spider\",\"createdAt\":1700000000000}\n",
+                "{\"type\":\"session/title\",\"data\":{\"title\":\"爬虫\"}}\n",
+                "{\"type\":\"user/message\",\"time\":1700000001000,\"data\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"抓取\"}]}}\n",
+                "{\"type\":\"assistant/message\",\"time\":1700000002000,\"data\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"完成\"}]}}\n",
+            ),
+        );
+        let (src, _) = detect_by_content(&p).unwrap().unwrap();
+        assert_eq!(src, ChatSource::Dsh);
+        let convs = parse_path(&p, src).unwrap();
+        assert_eq!(convs.len(), 1);
+        assert_eq!(convs[0].title.as_deref(), Some("爬虫"));
+        assert_eq!(convs[0].messages.len(), 2);
+        assert_eq!(convs[0].messages[0].content, "抓取");
+        assert_eq!(convs[0].messages[1].role, "assistant");
+        assert_eq!(convs[0].messages[1].timestamp, 1_700_000_002_000);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

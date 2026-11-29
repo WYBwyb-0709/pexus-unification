@@ -30,6 +30,22 @@ cargo run -p pexus-cli -- --home ./.pexus call echo --args '{"text":"hello"}'
 cargo run -p pexus-cli -- --home ./.pexus mcp stdio
 cargo run -p pexus-cli -- --home ./.pexus mcp http --port 8787
 
+# 移动端消息（P2P 优先，Nostr relay 备用，端到端加密）
+# 1) 在两个终端各启动一个节点（身份 nsec 自动落盘，重启不变）：
+cargo run -p pexus-cli -- --home ./node-a mesh serve --addr 127.0.0.1:9750
+cargo run -p pexus-cli -- --home ./node-b mesh serve --addr 127.0.0.1:9751
+# 2) 查看身份（npub，可与 Nostr 生态互通）：
+cargo run -p pexus-cli -- --home ./node-b mesh identity
+# 3) A 给 B 发消息（P2P 直连；不可达可加 --peer-addr 或经 relay）：
+cargo run -p pexus-cli -- --home ./node-a mesh send <B的npub> "你好" --peer-addr 127.0.0.1:9751
+# 4) B 收件（独立进程也能读到，收件箱已持久化）：
+cargo run -p pexus-cli -- --home ./node-b mesh messages
+# 5) 配置 Nostr 备用中继 / 重试离线队列：
+cargo run -p pexus-cli -- --home ./node-a mesh add-relay wss://relay.damus.io
+cargo run -p pexus-cli -- --home ./node-a mesh flush
+# 移动端 PWA：用静态服务器托管 mobile/，并把 /mcp 代理到 mesh 节点的 mcp http 端点。
+# 页面支持 ?api=http://host:8787&theme=dark|light&lang=zh|en；可安装到手机主屏。
+
 # WASM 预编译（动效模块）
 bash scripts/build_wasm.sh
 
@@ -55,6 +71,7 @@ cd lean && lake build
 | `crates/pexus-bridge` `pexus-runtime` `pexus-cli` | MCP/HTTP/WS、组装层、CLI |
 | `crates/pexus-motion` `crates/pexus-sys` | WASM 动效计算、C 系统层 FFI |
 | `crates/pexus-keyring` `crates/pexus-desktop` | OS keyring 凭证注入、系统托盘 + egui 原生渲染降级 |
+| `crates/pexus-mesh` `mobile/` | P2P/Nostr 加密消息核心、移动端 PWA（双语双主题、离线队列） |
 | `crates/pexus-compat/src/quickjs_host.rs` | 真实 rquickjs 隔离宿主（内存/中断限制 + 能力代理） |
 | `crates/pexus-ledger/src/sqlite_store.rs` | SQLite 可替换存储（WAL + 哈希链校验） |
 | `lean/Pexus` | Core 不变量形式化 |
