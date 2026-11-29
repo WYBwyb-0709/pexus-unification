@@ -1,0 +1,10 @@
+[package]
+name = "pexus-keyring"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pexus-types = { workspace = true }
+parking_lot = { workspace = true }
+keyring = { workspace = true }

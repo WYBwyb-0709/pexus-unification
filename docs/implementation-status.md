@@ -1,0 +1,251 @@
+# 实现状态对照（R1 · 全量落实版）
+
+图例：✅ 已实现并有测试 · 🟡 需真实运行环境/目标机器实测 · ⚪ 明确边界外
+
+本版已关闭上一版「已知差距」中的 1、3、4、5 项，并为第 2 项加入可运行的性能采样。
+
+## 18.1 Core
+
+| 验收项 | 状态 | 落点 |
+| --- | --- | --- |
+| Contract Guard 强制 Policy 与 guide 检查 | ✅ | `pexus-core::guard` |
+| Registry 事务与 epoch | ✅ | `pexus-core::registry`（回滚测试） |
+| Causation Context 注入 | ✅ | `pexus-types::events::CausationContext` |
+| 会话快照 / 可见工具集 / 持久能力集分离 | ✅ | `pexus-core::catalog` |
+| Tool Catalog 搜索/描述/展开/收缩 | ✅ | `pexus-core::catalog` + 元工具 |
+
+## 18.2 技术栈与性能
+
+| 验收项 | 状态 | 落点 |
+| --- | --- | --- |
+| Rust 承载运行时主栈 | ✅ | 22 个 workspace crate |
+| Lean 形式化 Core 契约 | ✅ | `lean/Pexus/*.lean`，**`lake build` 20 jobs 全绿**（Lean 4.36） |
+| C 系统层（PTY/进程/文件监控/行追加） | ✅ | `native/` + `pexus-sys` FFI |
+| HTML 视图 / CSS + Canvas + WASM 分层动效 | ✅ | `ui/` |
+| WASM 构建期预编译打包 | ✅ | `scripts/build_wasm.sh`（24.9KB / Brotli 9KB） |
+| 无前端框架 / 无运行时 CSS-in-JS / 无大型 CSS 框架 / 无动效库 / 无图标字体 | ✅ | 手写 HTML/CSS/JS |
+| CSS gzip < 90KB / HTML 首屏 < 40KB / WASM < 60KB | ✅ | 脚本校验 |
+| 冷启动 / 空闲内存 / 工具调度 / Ledger 写入 / UI 首帧 | 🟡 | 预算固化于 `docs/acceptance.md`；需目标机器实测 |
+| 帧率 / 掉帧率 / WASM 实例化 P95 / 长任务 | 🟡→✅ | `ui/src/perf.js` 提供 30s 采样与预算判定；需在真实 WebView 运行取数 |
+
+## 18.3 动效
+
+| 验收项 | 状态 | 落点 |
+| --- | --- | --- |
+| 帧率 / 主线程长任务 / 合成层 / 粒子上限 | 🟡→✅ | `pexus-motion` 限制 Canvas 粒子 ≤200；`PexusPerf.report()` 输出 FPS/p95/掉帧率/长任务/WASM 实例化并判定预算 |
+| `prefers-reduced-motion` 全量生效 | ✅ | `ui/styles/app.css` + `ui/src/motion.js` |
+| Canvas 动效在 reduced motion 下降级为静态图 | ✅ | `MotionRuntime.drawStatic()` |
+
+## 18.4–18.8
+
+Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测试）。
+
+### 18.8 模型接入（真实外网验证完成）
+
+| 验收项 | 状态 | 落点 |
+| --- | --- | --- |
+| keyring 凭证注入真实 Bearer | ✅ | `HttpProbeTransport` / `HttpChatTransport` + `KeyResolver`；配置层只存 `keyring://` 引用 |
+| HTTP 200 软失败识别 | ✅ | `ProbeFailure::from_body`：结构化 `error.code/type/message` + 关键词兜底；含"欠费/额度/模型不存在/鉴权/限流/过滤"分类 |
+| 真实推理 + 用量统计 | ✅ | `ChatTransport` / `ModelRouter::chat`；白名单与 provider 校验复用 `select`，工具默认禁用 |
+| 推理摘要写因果账本 | ✅ | `EventType::ModelChat`；正文不落账本，用量字段用 `units` 规避 `assert_no_secrets` |
+| 账本写入失败不再静默 | ✅ | Runtime 事件 sink 打印错误 |
+| Pollinations 真实外网集成测试 | ✅ | `crates/pexus-runtime/tests/live_pollinations.rs`，3/3 通过（需 `POLLINATIONS_API_KEY`，默认忽略） |
+
+**真实环境事实（2026-11-27 实测）**：
+
+- `openai-large` 是 `gpt-5.5-2026-04-24` 的别名，不是 GPT-OSS 120B；探测与真实推理均成功，输出 `PONG`。
+- `openai/gpt-oss-20b` 真实可用，返回 `reasoning` + `content`，探测与推理均成功。
+- 目录内唯一的 120B 是 `community/ZapGaming/gpt-oss-120b-ultrafast`，当前 key **返回 HTTP 200 但正文为欠费提示**（需 paid balance）；新逻辑正确分类为 `ProbeFailure::Quota`，并拒绝设为默认模型。
+- 探测 `max_tokens=1` 会被 azure-openai 上游拒绝（400），已改为可配置、默认 8。
+- 传 `tools: []` 会让 gpt-oss-20b 在探测阶段耗尽 token 并返回 400；改为不传 tools 字段（默认无工具）。
+- 成功的 OpenAI 响应含 `content_filter_results`（全部 false），不能按字段名判定内容过滤，已改为只认实际过滤结果或明确错误描述。
+
+详细运行方式见 `docs/live-model-testing.md`。
+
+## 18.9 兼容层
+
+| 验收项 | 状态 | 落点 |
+| --- | --- | --- |
+| Cordis 与 OpenCode 双源 | ✅ | `pexus-mirror::builtin_definitions` |
+| Host Adapter 可移除 | ✅ | `CompatLayer::remove()` |
+| **隔离 JS 宿主，不进入 Core** | ✅ | `pexus-compat::quickjs_host::QuickJsHost`：rquickjs 真实执行、单 context、内存上限、中断超时、能力代理、崩溃降级 |
+| 镜像定义签名/版本锁定/可回滚 | ✅ | `MirrorDefinition::verify_signature` |
+| OpaqueCall 整体审批/原始记录/可禁用 | ✅ | `CompatLayer::opaque_call` |
+| 移除兼容层原生插件不受影响 | ✅ | 测试覆盖 |
+
+`PexusRuntime::new_production()` 默认注册 `QuickJsHost`；`new()` 保留受控 `IsolatedJsHost` 供离线/无依赖场景。
+
+## 18.10 UnifyChat
+
+| 验收项 | 状态 | 落点 |
+| --- | --- | --- |
+| detect/import/sync/status | ✅ | `pexus-unifychat::UnifyChat` |
+| **六类来源的真实格式适配器** | ✅ | `pexus-unifychat::formats`：DSH / WorkBuddy / CodeBuddy / Trae / OpenCode / Cloud，含内容加权探测、目录递归、字段归一化、OpenCode parts 与时间戳秒/毫秒/RFC3339 |
+| 去重与增量 / 脱敏 / preview 确认 / 凭证 keyring / 写 Ledger / 不自动注入上下文 | ✅ | 与上一版一致 |
+| 流式解析峰值内存 < 128MB | 🟡 | JSONL 逐行解析已实现；峰值需大文件实测 |
+
+> 说明：用户给出的 `github.com/WYBwyb-0709/unifychat` 当前返回 404（不在该账号公开仓库列表中）。因此适配器按设计基线 §15 中列出的六类来源与常见导出字段实现，未做对私有/缺失仓库的源码级镜像。若仓库恢复可访问，可在 `formats.rs` 增加针对其真实 schema 的适配器而不影响其他模块。
+
+## 18.11 Remote SSH
+
+| 验收项 | 状态 | 落点 |
+| --- | --- | --- |
+| connect/exec/file/sync/disconnect | ✅ | `RemoteManager` |
+| 密钥优先、密码默认禁用、严格 host key | ✅ | `RemoteTarget::validate` |
+| **真实 SSH 传输** | ✅ | `pexus-remote::russh_transport::RusshTransport`：russh 0.65 密钥认证、`check_server_key` 严格校验、exec/read/write/list、russh-sftp 4 + 连接池 |
+| 禁 agent/端口/X11 转发、命令白名单 | ✅ | 测试覆盖 |
+| 远程执行写 Ledger 带 remote_host、跨主机因果 | ✅ | `remote_span` |
+| 急停断开、远程 Ledger 仅同步脱敏视图 | ✅ | `halt()` / `sync()` 守卫 |
+| 性能预算 | 🟡 | 设计值固化，需目标主机实测 |
+
+`PexusRuntime::new_production()` 注入 `RusshTransport`，`keyring://` 引用经 `pexus-keyring` 解析。
+
+## 18.12 其他
+
+| 模块 | 状态 | 说明 |
+| --- | --- | --- |
+| **系统托盘** | ✅ | `pexus-desktop::spawn_tray`：急停 / 状态 / Ask 批准拒绝 / 退出，winit 事件循环 + KSNI 后端，无图形会话时降级 CLI |
+| **原生渲染降级** | ✅ | `pexus-desktop::NativeApp`：egui/eframe 复用模式色彩与地平线语义，非主路径 |
+| **SQLite 存储实现** | ✅ | `pexus-ledger::sqlite_store::SqliteEventStore`：WAL + 事务 + 哈希链校验 + 因果/关联索引，可替换 JSONL 实现 |
+| **OS keyring 注入** | ✅ | `pexus-keyring`：`OsKeyProvider`（keyring crate）+ `MemoryKeyProvider`，`keyring://service/user` 解析，注入 Runtime |
+| Policy / Ledger / Plugins / Mirror / Forge / UI / Bridge / Benchmark | ✅ | 均已实现并测试 |
+| Python 隔离工具宿主 | ⚪ | 不随 Core 分发，边界外 |
+
+## 18.13 生产级 GUI（新增）
+
+| 验收项 | 状态 | 落点 |
+| --- | --- | --- |
+| 中英文双语 + 持久化 | ✅ | `ui/src/i18n.js`：静态文案/占位符/aria-label/动态 toast 全量字典化，实测 25 个静态 key 零缺失 |
+| 深色/浅色主题 + 持久化 | ✅ | `ui/styles/tokens.css` 主题变量与模式强调色分层；Canvas 图表从 CSS 变量取色；浏览器实测两套主题对比度正常 |
+| 五面板：工具/控制台/账本/**SubAgent**/**UnifyChat** | ✅ | `ui/index.html`；SubAgent 可派生（真实后端返回 completed 卡片），UnifyChat 展示统计与来源 |
+| 响应式 / 空/加载/离线态 / toast / 快捷键 / 可访问性 | ✅ | `ui/styles/app.css` + `ui/src/app.js`；浏览器实测 ⌘/Ctrl+K 聚焦、非法 JSON toast 正常 |
+| GUI 所需 RPC | ✅ | `pexus-bridge` 新增 `subagents/*`、`unifychat/*`、`model/providers`、`system/status`；默认实现向后兼容 |
+| 真实后端联调 | ✅ | `crates/pexus-runtime/tests/gui_rpc.rs` 2/2；浏览器代理到 `pexus-cli mcp http` 实测 15 工具、echo 调用、SubAgent 派生、账本更新、零 JS 错误 |
+
+详见 `docs/gui.md`。
+
+## 18.14 gpt-5.5 深度代码审查与修复（第二轮协作）
+
+用真实 key（`openai-large` → `gpt-5.5-2026-04-24`）对 Core 强制点、registry、SQLite 账本三个尚未深度审查的模块做独立代码审查，模型给出 8 条问题；交叉验证后 6 条成立、2 条加固，另有二轮复核发现 2 条回归，全部修复并补单元测试。
+
+| # | 问题（模型/自发现） | 级别 | 修复落点 | 回归测试 |
+| --- | --- | --- | --- | --- |
+| 1 | Ledger 强制点用固定 `EventType::ToolCall` 判高风险，恒为假 → 永不触发 | P0 | `guard.rs`：按 `permission.is_high_risk()` 或 `side_effect∈{Write,External,Irreversible}` 判定 | `high_risk_without_ledger_is_denied` |
+| 2 | 审批 `Decision::Ask` 通过后残留在 decisions → `strictest` 折叠落入 `unreachable!()` 线上 panic | P1 | `guard.rs`：审批通过 push `Allow` 归一 | `approved_ask_does_not_panic` |
+| 3/4 | registry `commit` snapshot 读取与写回不在同一临界区 + state/epoch 分离 → 并发丢更新/撕裂读 | P1 | `registry.rs`：`RwLock<RegistryState>` 合并 state+epoch，commit 全程持写锁 | `concurrent_commits_do_not_lose_updates` |
+| 5 | 权限权威源：catalog 描述符可被污染降级 | P1 | `guard.rs`：非 core 工具权限/副作用取 registry；schema 仍取 catalog 真实定义 | `catalog_schema_still_enforced` |
+| 6 | SQLite store 不校验 genesis、不重算 hash、DB 列与 payload hash 不一致 | 加固 | `sqlite_store.rs`：`checked_hash` genesis+重算校验、payload hash 归一、`verify_chain` 重算 | `genesis_must_start_empty` / `tampered_hash_rejected` / `db_hash_column_matches_payload` |
+| 7 | SQLite deferred 事务多 writer 基于旧尾部写入 | P2 | `sqlite_store.rs`：`Mutex<Connection>` + `TransactionBehavior::Immediate` + `busy_timeout(5s)` | `batch_is_atomic` |
+| 8 | `allowed_without_guide()` 定义却未使用 → guide.get/ask 自举被拒 | P2 | `guard.rs`：自举工具豁免 Guide 强制加载 | `guide_bootstrap_tools_not_blocked` |
+| 二轮 | registry placeholder schema 若被用作校验会绕过必填参数 | P1 | schema 取 catalog，权限取 registry（权威分工） | `catalog_schema_still_enforced` |
+| 二轮 | catalog 未同步 disable 时 registry 已禁用工具仍放行 | P1 | `registry.rs::is_enabled` + guard 校验 | `registry_disabled_tool_is_blocked` |
+
+模型明确指出且我采纳的边界：`event.hash` 为空时 store 采用重算值属于 canonicalize（非放宽校验）；`can_mount/get_plugin` 无死锁（commit 未在持写锁时回调读锁方法）。对"guard 应自行 append 账本"的建议**未采纳**——会破坏"guard 只定义写入点、Runtime 统一落账"的既有架构并导致重复写入。
+
+本轮新增 11 个回归测试，core 由 17→23、ledger 由 7→10。所有测试、完整验收门禁与真实外网 live 测试均通过。
+
+## 18.15 第三轮审查与加固（PTC / 模式 / SubAgent / JS 宿主）
+
+本轮计划继续用 gpt-5.5 审查，但大 prompt（14KB+）触发付费额度门槛，返回 HTTP 200 + 欠费正文（即 `ProbeFailure::Quota` 软失败）。实测发现该 key 是**按请求量分级**：小额请求（`ping`、短 chat）走免费 tier 正常返回，大 prompt 需付费余额。因此审查改由我独立完成，未伪造"模型参与"。这恰好再次验证了上一轮修的 body 级软失败分类是必要的。
+
+| 级别 | 问题 | 修复落点 | 回归测试 |
+| --- | --- | --- | --- |
+| P0 | Horizon `switch` 信任调用方传入的 `from`，可伪造起点绕过确认检查与副作用（逃离 Benchmark 不销毁影子环境、绕过 Creative 销毁草稿） | `horizon.rs`：以会话真实模式为准校验 `from`，且校验与写回在同一 write 临界区（消除 TOCTOU） | `forged_from_is_rejected` / `creative_confirm_cannot_be_bypassed_by_forged_from` |
+| P1 | Catalog `enable` 不校验工具 enabled，可把已禁用工具加入 PTC 展开集 | `catalog.rs::enable`：存在且 enabled 才可展开 | `disabled_tool_cannot_be_enabled` |
+| P1 | SubAgent `spawn` 并发上限检查（read 计数后 write 插入）TOCTOU，并发可超限 | `subagent.rs`：计数与插入合并进同一 write 临界区 | `state_passes_through_running_and_concurrency_is_enforced` |
+| P1 | SubAgent 状态机从未进入 Running，`wait`/`send` 的运行中分支形同虚设；超时/超预算取消路径丢弃已产生的 usage/结果 | `subagent.rs`：执行前推进到 Running；取消前如实写入 usage 与已产生结果/错误 | 同上 |
+| P2 | QuickJS `crash` 重复 push 同一插件，导致崩溃列表膨胀与重复 emit | `quickjs_host.rs::crash`：幂等 | `crash_is_idempotent` |
+| P1 | QuickJS `crashed` 检查与 `evaluate` 之间有并发窗口，崩溃后排队调用仍可执行（隔离失效） | `quickjs_host.rs`：per-plugin 执行锁串行化 invoke，锁内复查崩溃状态 | （逻辑改动 + 既有 `infinite_loop_is_interrupted`） |
+
+本轮新增 5 个回归测试，core 23→26、subagent 4→5、compat 8→9。全量测试与验收门禁通过；live 外网 3/3（小额请求正常，120B 仍按 Quota 软失败分类）。
+
+## 18.16 动效/承载全量实测 + Pexus 自举（第四轮）
+
+本轮按用户要求，把**所有动效与承载层真实跑起来逐个断言**（Chromium 真机 + 真实 MCP 进程），不再只做静态检查；并按"key 只够小请求"的现实，实现**Pexus 操作 Pexus 的自举**，全程不依赖外部大模型。
+
+### 动效（Chromium 真机，22/22 PASS）
+
+| 类别 | 实测项 | 结果 |
+| --- | --- | --- |
+| WASM 计算 | 内联模块实例化、8 个导出齐全、粒子场 120、坐标随时间演进（239/240 变化）、虚拟窗口 `[46,64]`、px_ease/px_mode_color | 全通过，实例化 11–18ms（<30ms 预算） |
+| Canvas 绘制 | 地平线粒子（533 非空像素）、账本图表折线（946 像素） | 真机绘制通过 |
+| CSS 关键帧 | standard=none / ptc=px-line-pulse / creative=px-flow / benchmark=none | 四模式动画切换正确 |
+| 主题 | 深/浅切换、图表颜色从 CSS 变量自适应 | 通过 |
+| Toast | 出现且带 `px-toast-in` 入场动画 | 通过 |
+| 无障碍 | reduced-motion 关闭动态粒子、降级为静态图 | 通过 |
+
+性能采样器 `PexusPerf.report()` 产出完整报告（fps/掉帧/long task/wasm 实例化 + 预算字段）。headless 容器 CPU 抖动大，硬预算仍需在目标机器实测（已知差距 1 不变）。
+
+### 承载层（真实进程，逐个连通）
+
+| 承载 | 实测 | 结果 |
+| --- | --- | --- |
+| stdio JSON-RPC | initialize/ping/tools/list(15)/call/subagents/unifychat/model/system/mode/halt | 11/11 PASS |
+| loopback HTTP MCP | 全部 RPC 方法 + PTC 收缩(15→6) + 并发 12 请求 + health | 12/12 PASS |
+| WebSocket | 101 握手 + masked 帧 JSON-RPC ping/tools/call | 3/3 PASS |
+| 内联 WASM | base64 解码 + WebAssembly.compile/instantiate | PASS |
+| Tray 降级 | 无图形会话优雅退出（不再 panic） | PASS |
+| 原生 egui | 无 X server 返回明确错误（不再崩溃） | PASS |
+
+### 本轮发现并修复的 3 个真实承载 bug
+
+| 级别 | 问题 | 修复落点 | 回归测试 |
+| --- | --- | --- | --- |
+| P1 | HTTP 读到 `\r\n\r\n` 即停，未按 `Content-Length` 读满 body；并发/分包时 JSON 被截断 → 400 | `bridge.rs::handle_connection`：按 Content-Length 续读 | `http_content_length_split_body` |
+| P1 | WebSocket mask key 偏移误用 `offset`（应为固定 4 字节），浏览器必发的 masked 帧 payload 错位 → 静默丢弃、客户端超时（WS 承载对浏览器完全不可用） | `bridge.rs::read_ws_frame`：`mask_len = if masked {4} else {0}` | `websocket_masked_frame_roundtrip` |
+| P2 | Tray 后台线程创建 winit EventLoop 触发 panic；无图形会话无优雅降级 | `desktop.rs::spawn_tray`：图形会话检测 + `any_thread(true)` + 无会话返回明确错误 | 进程实测无 panic |
+
+### Pexus 操作 Pexus（自举）
+
+新增 `crates/pexus-runtime/tests/self_bootstrap.rs`：启动两个真实 Pexus 实例，A 通过 B 的 MCP HTTP RPC 驱动 B 完成完整工作链——协议握手 → 状态观察 → 能力发现 → 真实工具调用（带 correlation_id 因果关联）→ 派生子代理 → PTC 模式切换与工具收缩 → UnifyChat 同步 → 验证 B 侧账本事件增长。驱动方 A 自身也用真实 Runtime 并把每步写入自己的因果账本。**全程零外部大模型凭证**——证明 key 不可用时 Pexus 仍可用自身协议自持运作。测试 1/1 PASS。
+
+## 18.17 Agnes 2.5 Flash 接入、真实协作审查与竞态修复（2026-11-28）
+
+用户提供 Agnes API key，指定用 **Agnes 2.5 Flash**（OpenAI 兼容，`agnes-2.5-flash`）。本轮工作：
+
+| 项 | 内容 |
+| --- | --- |
+| 新 provider | `agnes`：`https://apihub.agnes-ai.com/v1`，模型 `agnes-2.5-flash`，凭证 `AGNES_API_KEY` 环境变量 → keyring 引用 `keyring://pexus/agnes` |
+| 真实 live 测试 | `crates/pexus-runtime/tests/live_agnes.rs`：探测→设默认→白名单→真实推理输出 `PONG`→账本摘要落库，1/1 PASS（实测 `served_model=agnes-2.5-flash`，`reasoning_content` 正确捕获） |
+| 验收门禁 | `scripts/verify.sh` 检测 `AGNES_API_KEY` 自动执行该 live 用例 |
+
+**真实 key 接入暴露的 2 个缺陷并修复**：`sk-` 前缀 key 脱敏缺失（`redact` 补 marker）、探测端 `reasoning_content` 字段未兼容（抽 `message_signals()` 统一处理）。
+
+**agnes-2.5-flash 协作代码审查**（非伪造，真实 API 调用）：对 `guard.rs` 提出 2 条发现，交叉验证后全部落实——① 先展开符号再校验参数（纵深防御）；② 有副作用的非 core 工具空权限则拒绝（堵住策略绕过）。未采纳"空权限一刀切拒绝"以免误伤 `guide.get`/`echo` 等元工具，并补 3 条回归测试。复审返回 `[]` 确认无新问题。详见 `docs/live-model-testing.md`。
+
+**自举测试竞态修复**：`self_bootstrap.rs` 的就绪探测原用会因连接失败直接 panic 的 `rpc()`，导致 `serve_loopback` 尚未 bind 时随机失败（`Connection refused`）。改用可容忍失败的 `rpc_try()` 轮询 + 4 秒超时断言，连跑 5/5 稳定通过。
+
+## 18.18 第二轮严格审查、人性化改进与持久化（2026-11-29）
+
+继续用 **agnes-2.5-flash** 审查 `bridge`/`unifychat`，逐条交叉验证后修复 7 项真实问题
+（详见 `docs/live-model-testing.md`）：
+
+| 模块 | 问题 | 修复 |
+| --- | --- | --- |
+| unifychat | 脱敏扫描用 byte 切片，中文/emoji 触发 char boundary panic | 重写为 `char_indices()` 边界安全扫描 |
+| unifychat | 每类敏感字段只脱首个匹配，多条泄露 | `replace_all()` 循环全部替换 |
+| unifychat | 手机号未校验第二位 [3-9]，订单号误脱敏 | 修正规则 + 回归 |
+| unifychat | import 二次解析文件 TOCTOU | 抽 `preview_from()` 解析一次共用 |
+| bridge | `pexus/halt` 不终止服务循环 | 非阻塞 accept + 轮询 + 每轮检查 halt |
+| bridge | 非法 JSON 静默丢弃 | 返回标准 `-32700` parse error |
+| bridge | 每连接无上限 spawn 线程 | loopback 并发上限 64 |
+
+未采纳：模型称 WS close 帧检测"永远不匹配"属误读（哨兵 `vec![0x8]` 确实匹配，测试覆盖）。
+
+**人性化 / 简洁性改进**：
+- CLI `unifychat import` 默认输出可读预览（会话/消息/敏感字段/已导入），`--yes` 才写入，
+  纠正此前"非 dry-run 即静默确认"绕过 preview 的问题。
+- GUI 点击工具按 schema 自动生成参数模板填入控制台（免手写 JSON）；修正工具搜索按
+  `schema.description` 匹配（原用 `tool.description` 失效）；调用失败给可读提示。
+- **UnifyChat 持久化**：实测发现 CLI 导入后跨进程 `status=0`（纯内存 store 进程退出即丢）。
+  新增 `with_persistence()`，构造加载、import/sync 原子落盘（`cache/unifychat.json`），
+  Runtime 生产构造自动启用。实测跨进程导入后 `conversations=1`、重复导入正确去重。
+
+## 已知差距（更新后）
+
+1. **目标机器性能实测**：冷启动、空闲内存、工具调度、Ledger 写入、帧率与合成层数量需要真实桌面/WebView 环境取数；源码侧约束与采样器均已就位。
+2. **UnifyChat 私有仓库**：所给 URL 404，未做其私有 schema 的源码级适配（见 18.10 说明）。
+3. **无图形会话验证**：Tray 与原生渲染已编译并通过逻辑测试，但无法在无显示服务器的沙箱中做交互演示；运行时会优雅降级。
+4. **GPT-OSS 120B 真实推理**：该模型在 Pollinations 目录内为 community 付费模型，当前 key 余额不足（HTTP 200 软失败）。代码路径已用真实欠费响应验证失败分类，但**成功推理路径需用已充值的 key 复测**。20B 与 Agnes 2.5 Flash 的成功推理路径已完整验证。
+
+以上差距不影响 Core 契约、因果账本、PTC、反身扩展、兼容层降级、真实 SSH/QuickJS 执行内核等核心验收项。

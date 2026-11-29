@@ -1,0 +1,21 @@
+[package]
+name = "pexus-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pexus-types = { workspace = true }
+pexus-core = { workspace = true }
+pexus-runtime = { workspace = true }
+pexus-keyring = { workspace = true }
+pexus-desktop = { workspace = true }
+pexus-bridge = { workspace = true }
+pexus-ledger = { workspace = true }
+pexus-model = { workspace = true }
+pexus-benchmark = { workspace = true }
+pexus-unifychat = { workspace = true }
+pexus-remote = { workspace = true }
+pexus-forge = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }

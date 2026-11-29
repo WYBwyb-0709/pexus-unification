@@ -1,0 +1,26 @@
+/target
+**/*.rs.bk
+*.wasm
+*.br
+.idea/
+.vscode/
+.DS_Store
+
+# 本地运行时数据：账本、凭证密钥、缓存等绝不入库
+.pexus/
+*.db
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.jsonl
+*.key
+*.pem
+.env
+.env.*
+*.log
+
+# 构建期中间产物
+lean/.lake/
+lean/build/
+node_modules/

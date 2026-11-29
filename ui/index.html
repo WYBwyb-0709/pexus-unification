@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-mode="standard" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
+  <title>Pexus Unification · 本地 Agent 运行时</title>
+  <link rel="stylesheet" href="./styles/tokens.css">
+  <link rel="stylesheet" href="./styles/app.css">
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="action.skip">跳到主内容</a>
+
+  <div class="horizon" aria-hidden="true">
+    <div class="horizon__flow"></div>
+    <canvas id="horizon-canvas" class="horizon__canvas" aria-hidden="true"></canvas>
+  </div>
+
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand__mark" aria-hidden="true">◆</span>
+      <span class="brand__name">PEXUS</span>
+      <span class="brand__sub" data-i18n="app.brand.sub">统一运行时 · R1</span>
+    </div>
+
+    <div class="mode-group" role="group" data-i18n-aria="nav.mode.label" aria-label="运行模式">
+      <span class="group-label" data-i18n="nav.mode.label">运行模式</span>
+      <button class="mode-btn" data-mode-target="standard" aria-pressed="true" data-i18n="nav.mode.standard">标准</button>
+      <button class="mode-btn" data-mode-target="ptc" aria-pressed="false" data-i18n="nav.mode.ptc">PTC</button>
+      <button class="mode-btn" data-mode-target="creative" aria-pressed="false" data-i18n="nav.mode.creative">创造</button>
+      <button class="mode-btn" data-mode-target="benchmark" aria-pressed="false" data-i18n="nav.mode.benchmark">基准</button>
+    </div>
+
+    <div class="pref-group" role="group">
+      <button id="lang-btn" class="pref-btn" data-i18n-aria="nav.lang.label" aria-label="语言" title="中文 / English">🌐 <span id="lang-label">中文</span></button>
+      <button id="theme-btn" class="pref-btn" data-i18n-aria="nav.theme.label" aria-label="主题">
+        <span id="theme-icon" aria-hidden="true">◐</span> <span id="theme-label" data-i18n="nav.theme.dark">深色</span>
+      </button>
+    </div>
+
+    <div class="status" role="status" aria-live="polite">
+      <span class="status__dot" aria-hidden="true"></span>
+      <span id="status-text" data-i18n="status.offline">后端离线 · 本地预览</span>
+    </div>
+  </header>
+
+  <main id="main" class="layout">
+    <section class="panel panel--tools" aria-labelledby="tools-title">
+      <div class="panel__head">
+        <h2 id="tools-title" data-i18n="panel.tools">可见工具集</h2>
+        <button class="secondary btn-icon" id="tools-refresh" data-i18n="action.refresh" data-i18n-aria="action.refresh">刷新</button>
+        <span class="badge" id="tool-count">0</span>
+      </div>
+      <div class="toolbar">
+        <label class="sr-only" for="tool-search" data-i18n="field.search">搜索工具</label>
+        <input id="tool-search" type="search" data-i18n-ph="field.search.ph" placeholder="搜索工具（PTC: tool.search）" autocomplete="off">
+      </div>
+      <div id="tool-list" class="virtual-list" role="list" aria-label="工具列表"></div>
+      <p class="hint" data-i18n="hint.ptc">PTC 模式：初始仅元工具可见，使用 tool.search → tool.enable 渐进展开。</p>
+    </section>
+
+    <section class="panel panel--console" aria-labelledby="console-title">
+      <div class="panel__head">
+        <h2 id="console-title" data-i18n="panel.console">调用控制台</h2>
+        <span class="badge badge--soft" id="session-name">session: ui</span>
+      </div>
+      <form id="call-form" class="call-form">
+        <label class="sr-only" for="call-name" data-i18n="field.tool">工具名</label>
+        <input id="call-name" value="echo" aria-label="工具名" data-i18n-aria="field.tool">
+        <label class="sr-only" for="call-args" data-i18n="field.args">参数 JSON</label>
+        <textarea id="call-args" rows="4" aria-label="参数 JSON" data-i18n-aria="field.args">{"text":"hello pexus"}</textarea>
+        <button type="submit" class="primary" data-i18n="action.call">调用工具</button>
+      </form>
+      <pre id="call-result" class="result" aria-live="polite">—</pre>
+    </section>
+
+    <section class="panel panel--ledger" aria-labelledby="ledger-title">
+      <div class="panel__head">
+        <h2 id="ledger-title" data-i18n="panel.ledger">因果账本</h2>
+        <span class="badge" id="event-count">0</span>
+      </div>
+      <canvas id="ledger-chart" class="chart" width="600" height="120" aria-label="事件密度图" role="img"></canvas>
+      <div id="ledger-list" class="event-list" role="list" aria-label="最近事件"></div>
+    </section>
+
+    <section class="panel panel--subagents" aria-labelledby="subagents-title">
+      <div class="panel__head">
+        <h2 id="subagents-title" data-i18n="panel.subagents">子 Agent</h2>
+        <button class="secondary btn-icon" id="subagents-refresh" data-i18n="action.refresh" data-i18n-aria="action.refresh">刷新</button>
+        <span class="badge" id="subagent-count">0</span>
+      </div>
+      <form id="spawn-form" class="spawn-form">
+        <label class="sr-only" for="spawn-task" data-i18n="field.task">任务描述</label>
+        <input id="spawn-task" data-i18n-ph="field.task.ph" placeholder="例如：分析因果账本最近 20 条事件" autocomplete="off">
+        <div class="form-row">
+          <select id="spawn-model" aria-label="model"><option value="">model: default</option></select>
+          <input id="spawn-depth" type="number" min="0" max="2" value="0" aria-label="depth">
+        </div>
+        <button type="submit" class="primary" data-i18n="action.spawn">派生</button>
+      </form>
+      <div id="subagent-list" class="card-list" role="list" aria-label="子 Agent 列表" style="margin-top:12px"></div>
+    </section>
+
+    <section class="panel panel--unifychat" aria-labelledby="unifychat-title">
+      <div class="panel__head">
+        <h2 id="unifychat-title" data-i18n="panel.unifychat">UnifyChat</h2>
+        <button class="secondary btn-icon" id="unifychat-refresh" data-i18n="action.refresh" data-i18n-aria="action.refresh">刷新</button>
+        <span class="badge badge--soft" id="unifychat-source-count">0</span>
+      </div>
+      <div id="unifychat-stats" class="stat-strip"></div>
+      <div id="unifychat-list" class="card-list" role="list" aria-label="聊天来源列表"></div>
+      <div class="credential-block">
+        <h3 data-i18n="panel.credentials">模型凭证</h3>
+        <div id="credential-list" class="credential-list" role="list" aria-label="模型凭证状态"></div>
+        <p class="hint" data-i18n="hint.credentials">在终端用 pexus auth setup &lt;provider&gt; --stdin 一条命令配置；状态只显示来源与脱敏指纹，不含明文。</p>
+      </div>
+      <p class="hint" data-i18n="shortcut.help">快捷键：⌘/Ctrl+K 搜索 · ⌘/Ctrl+R 刷新 · ⌘/Ctrl+. 急停 · Esc 关闭提示</p>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <span data-i18n="hint.footer">深紫等离子语义系统 · 模式即色彩 · 所有动效支持 prefers-reduced-motion</span>
+    <span class="footer__shortcuts" id="session-info">session: ui</span>
+    <button id="halt-btn" class="danger" data-i18n="action.halt">急停</button>
+  </footer>
+
+  <div id="toast-stack" class="toast-stack" role="status" aria-live="polite"></div>
+
+  <script src="./src/i18n.js"></script>
+  <script src="./src/perf.js"></script>
+  <script src="./src/wasm-inline.js"></script>
+  <script src="./src/bridge.js"></script>
+  <script src="./src/motion.js"></script>
+  <script src="./src/app.js"></script>
+</body>
+</html>

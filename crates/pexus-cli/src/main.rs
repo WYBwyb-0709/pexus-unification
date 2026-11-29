@@ -1,0 +1,616 @@
+//! Pexus Unification CLI。
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use clap::{Parser, Subcommand};
+use pexus_bridge::Bridge;
+use pexus_runtime::PexusRuntime;
+use pexus_types::config::RuntimeConfig;
+use pexus_types::events::{CausalQuery, CausationContext};
+use pexus_types::external::ChatSource;
+use pexus_types::Mode;
+
+#[derive(Parser)]
+#[command(name = "pexus", version, about = "Pexus Unification 本地 Agent 运行时")]
+struct Cli {
+    /// 运行时数据目录
+    #[arg(long, default_value = "./.pexus")]
+    home: PathBuf,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// 状态总览
+    Status,
+    /// 启动系统托盘（急停 / Ask 响应入口；无图形会话时降级）
+    Tray,
+    /// 启动原生渲染降级视图（egui，非主路径）
+    Native,
+    /// 调用工具
+    Call {
+        name: String,
+        #[arg(long, default_value = "{}")]
+        args: String,
+        #[arg(long, default_value = "cli")]
+        session: String,
+        #[arg(long, default_value = "standard")]
+        mode: String,
+    },
+    /// 列出可见工具
+    Tools {
+        #[arg(long, default_value = "cli")]
+        session: String,
+        #[arg(long, default_value = "standard")]
+        mode: String,
+    },
+    /// 查看 Guide
+    Guide {
+        #[arg(long, default_value = "cli")]
+        session: String,
+    },
+    /// 模式切换
+    Mode {
+        #[arg(long, default_value = "cli")]
+        session: String,
+        #[arg(long)]
+        set: Option<String>,
+    },
+    /// 因果账本
+    Ledger {
+        #[command(subcommand)]
+        action: LedgerAction,
+    },
+    /// 策略管理
+    Policy {
+        #[command(subcommand)]
+        action: PolicyAction,
+    },
+    /// 模型接入
+    Model {
+        #[command(subcommand)]
+        action: ModelAction,
+    },
+    /// API 凭证配置（一条命令完成：写入 keyring → 探测 → 设为默认）
+    Auth {
+        #[command(subcommand)]
+        action: AuthAction,
+    },
+    /// 基准测试
+    Benchmark {
+        #[command(subcommand)]
+        action: BenchmarkAction,
+    },
+    /// 聊天记录导入
+    Unifychat {
+        #[command(subcommand)]
+        action: UnifychatAction,
+    },
+    /// 远端 SSH
+    Remote {
+        #[command(subcommand)]
+        action: RemoteAction,
+    },
+    /// 反身扩展（创造模式）
+    Forge {
+        #[command(subcommand)]
+        action: ForgeAction,
+    },
+    /// MCP 服务
+    Mcp {
+        #[command(subcommand)]
+        transport: McpTransport,
+    },
+    /// 急停
+    Halt { reason: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum LedgerAction {
+    Query {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        correlation: Option<String>,
+        #[arg(long, default_value = "50")]
+        limit: usize,
+    },
+    Stats,
+}
+
+#[derive(Subcommand)]
+enum PolicyAction {
+    List,
+    Revoke { id: String },
+}
+
+#[derive(Subcommand)]
+enum ModelAction {
+    List,
+    Probe { provider: String, model: String },
+    SetDefault { provider: String, model: String },
+    Allow { reference: String },
+}
+
+#[derive(Subcommand)]
+enum AuthAction {
+    /// 列出内置 provider 及其凭证状态（来源 + 脱敏指纹，无明文）
+    List,
+    /// 一条命令配置 provider：写入 keyring → 探测 → 设为默认 → 加白名单
+    Setup {
+        /// provider id（agnes / pollinations / deepseek），省略则列出可选
+        provider: String,
+        /// 直接给 key（不留 shell 历史请用 --stdin）
+        #[arg(long, conflicts_with = "stdin")]
+        key: Option<String>,
+        /// 从标准输入读取 key（推荐：不进 shell 历史）
+        #[arg(long)]
+        stdin: bool,
+        /// 指定模型（默认取该 provider 的第一个预设模型）
+        #[arg(long)]
+        model: Option<String>,
+        /// 仅写入凭证，不探测、不设为默认（离线/CI 场景）
+        #[arg(long)]
+        no_probe: bool,
+    },
+    /// 删除某 provider 的凭证
+    Remove { provider: String },
+    /// 打印某 provider 的环境变量设置示例（keyring 不可用时走此路）
+    Env { provider: Option<String> },
+}
+
+#[derive(Subcommand)]
+enum BenchmarkAction {
+    List,
+    Run { suite: String },
+    Compare { suite: String },
+    Export { suite: String },
+}
+
+#[derive(Subcommand)]
+enum UnifychatAction {
+    Detect {
+        path: PathBuf,
+    },
+    /// 导入聊天记录。默认只预览；加 --yes 才真正写入。
+    Import {
+        source: String,
+        path: PathBuf,
+        /// 仅预览，不写入（默认行为已是预览，此参数用于显式表达）
+        #[arg(long)]
+        dry_run: bool,
+        /// 确认导入（跳过交互，适合脚本）
+        #[arg(long)]
+        yes: bool,
+    },
+    Sync {
+        source: String,
+    },
+    Status,
+}
+
+#[derive(Subcommand)]
+enum RemoteAction {
+    List,
+    Exec { target: String, command: String },
+    Disconnect { target: String },
+}
+
+#[derive(Subcommand)]
+enum ForgeAction {
+    Draft { intent: String },
+    Test { id: String },
+    Present { id: String },
+    Install { id: String },
+}
+
+#[derive(Subcommand)]
+enum McpTransport {
+    Stdio,
+    Http {
+        #[arg(long, default_value = "8787")]
+        port: u16,
+    },
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("error: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> pexus_types::Result<()> {
+    let cli = Cli::parse();
+    let config = RuntimeConfig::new(cli.home);
+    // CLI 统一用生产后端 + 分层凭证（keyring 优先、环境变量兜底），
+    // 这样 model probe/chat 走真实网络，且用户设置的 key 能被实际读取。
+    let key_provider: pexus_keyring::SharedKeyProvider =
+        Arc::new(pexus_keyring::LayeredKeyProvider::new());
+    let rt = PexusRuntime::new_production(config, key_provider)?;
+
+    match cli.command {
+        Commands::Tray => {
+            let rt_for_tray = rt.clone();
+            let handle = pexus_desktop::spawn_tray(Arc::new(move |action| match action {
+                pexus_desktop::TrayAction::Halt => {
+                    let _ = rt_for_tray.halt("tray");
+                }
+                pexus_desktop::TrayAction::ShowStatus => {
+                    eprintln!("[pexus] 托盘状态: halted={}", rt_for_tray.is_halted());
+                }
+                _ => {}
+            }))?;
+            println!("系统托盘已启动（退出请从托盘菜单选择）");
+            let _ = handle.join();
+        }
+        Commands::Native => {
+            let rt_for_ui = rt.clone();
+            let app = pexus_desktop::NativeApp::new(Arc::new(move |action| match action {
+                pexus_desktop::NativeAction::Halt => {
+                    let _ = rt_for_ui.halt("native-ui");
+                }
+                pexus_desktop::NativeAction::SetMode(mode) => {
+                    let _ = rt_for_ui.core.switch_mode("cli", mode, true);
+                }
+                pexus_desktop::NativeAction::AnswerAsk { .. } => {}
+            }));
+            pexus_desktop::run_native(app)
+                .map_err(|e| pexus_types::PexusError::External(format!("原生渲染失败: {e}")))?;
+        }
+        Commands::Status => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "instance": rt.config.instance_id,
+                    "mode": rt.core.mode("cli").as_str(),
+                    "sessions": rt.sessions(),
+                    "tools": rt.core.catalog.visible_tools("cli", Mode::Standard).len(),
+                    "plugins": rt.plugin.list().len(),
+                    "halted": rt.is_halted(),
+                }))
+                .unwrap()
+            );
+        }
+        Commands::Call {
+            name,
+            args,
+            session,
+            mode,
+        } => {
+            rt.init_session(&session)?;
+            let mode = Mode::parse(&mode)
+                .ok_or_else(|| pexus_types::PexusError::Config("未知模式".into()))?;
+            let arguments: serde_json::Value = serde_json::from_str(&args)
+                .map_err(|e| pexus_types::PexusError::Config(format!("参数 JSON 非法: {e}")))?;
+            let ctx = CausationContext::root(&session, mode);
+            let result = rt.call_tool(&name, arguments, &ctx, mode)?;
+            println!("{}", serde_json::to_string_pretty(&result).unwrap());
+        }
+        Commands::Tools { session, mode } => {
+            rt.init_session(&session)?;
+            let mode = Mode::parse(&mode).unwrap_or(Mode::Standard);
+            let tools = rt.core.catalog.visible_tools(&session, mode);
+            for t in tools {
+                println!(
+                    "{}\t{}\t{:?}\t{}",
+                    t.name, t.plugin, t.side_effect, t.schema.description
+                );
+            }
+        }
+        Commands::Guide { session } => {
+            rt.init_session(&session)?;
+            println!("{}", rt.core.guide.load(&session, "main")?);
+        }
+        Commands::Mode { session, set } => {
+            rt.init_session(&session)?;
+            match set {
+                Some(m) => {
+                    let mode = Mode::parse(&m)
+                        .ok_or_else(|| pexus_types::PexusError::Config("未知模式".into()))?;
+                    rt.core.switch_mode(&session, mode, true)?;
+                    println!("mode = {}", mode);
+                }
+                None => println!("mode = {}", rt.core.mode(&session)),
+            }
+        }
+        Commands::Ledger { action } => match action {
+            LedgerAction::Query {
+                session,
+                correlation,
+                limit,
+            } => {
+                let q = CausalQuery {
+                    session,
+                    correlation_id: correlation,
+                    limit,
+                    ..Default::default()
+                };
+                for node in rt.ledger.query(&q) {
+                    println!(
+                        "{}\t{:?}\t{}\t{}",
+                        node.event_id, node.event_type, node.session, node.causation_id
+                    );
+                }
+            }
+            LedgerAction::Stats => println!(
+                "{}",
+                serde_json::to_string_pretty(&rt.ledger.stats()).unwrap()
+            ),
+        },
+        Commands::Policy { action } => match action {
+            PolicyAction::List => println!(
+                "{}",
+                serde_json::to_string_pretty(&rt.policy.list()).unwrap()
+            ),
+            PolicyAction::Revoke { id } => rt.policy.revoke(&id)?,
+        },
+        Commands::Model { action } => match action {
+            ModelAction::List => println!(
+                "{}",
+                serde_json::to_string_pretty(&rt.model.list_models()).unwrap()
+            ),
+            ModelAction::Probe { provider, model } => {
+                let r = rt.model.probe(&provider, &model)?;
+                println!("{}", serde_json::to_string_pretty(&r).unwrap());
+            }
+            ModelAction::SetDefault { provider, model } => {
+                rt.model.set_default(&provider, &model)?
+            }
+            ModelAction::Allow { reference } => rt.model.allow(&reference)?,
+        },
+        Commands::Auth { action } => match action {
+            AuthAction::List => {
+                use pexus_bridge::RpcHandler;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rt.auth_status()).unwrap()
+                );
+            }
+            AuthAction::Env { provider } => {
+                let ids: Vec<String> = match provider {
+                    Some(p) => vec![p],
+                    None => pexus_model::builtin_providers()
+                        .iter()
+                        .map(|p| p.id.clone())
+                        .collect(),
+                };
+                for id in ids {
+                    let reference = format!("keyring://pexus/{id}");
+                    match pexus_keyring::env_var_for_reference(&reference) {
+                        Some(var) => println!(
+                            "# {id}（临时/无 keyring 场景）：\nexport {var}='你的-{id}-key'\n"
+                        ),
+                        None => println!("# {id}: 无法推导环境变量名\n"),
+                    }
+                }
+                println!("提示：设好环境变量后可直接 `pexus model probe <provider> <model>`；");
+                println!("      想持久保存请用 `pexus auth setup <provider> --stdin`（写入系统钥匙串）。");
+            }
+            AuthAction::Setup {
+                provider,
+                key,
+                stdin,
+                model,
+                no_probe,
+            } => {
+                use pexus_bridge::RpcHandler;
+
+                // 1) 解析 provider 预设（未知 id 给出清晰可选列表）。
+                let preset = pexus_model::builtin_provider(&provider).ok_or_else(|| {
+                    pexus_types::PexusError::Config(format!(
+                        "未知 provider '{provider}'，可选：{}",
+                        pexus_model::builtin_providers()
+                            .iter()
+                            .map(|p| p.id.clone())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ))
+                })?;
+                let chosen_model = model.unwrap_or_else(|| preset.models[0].clone());
+
+                // 2) 读取 key：--stdin 优先，其次 --key，最后沿用已配置值。
+                let secret = if stdin {
+                    let mut line = String::new();
+                    std::io::stdin().read_line(&mut line).map_err(|e| {
+                        pexus_types::PexusError::Io(format!("读取 stdin 失败: {e}"))
+                    })?;
+                    let trimmed = line.trim().to_string();
+                    if trimmed.is_empty() {
+                        return Err(pexus_types::PexusError::Config("stdin 未提供 key".into()));
+                    }
+                    trimmed
+                } else if let Some(k) = key {
+                    k.trim().to_string()
+                } else {
+                    String::new()
+                };
+
+                let reference = preset.api_key_ref.clone().unwrap_or_default();
+                if !secret.is_empty() {
+                    if reference.is_empty() {
+                        return Err(pexus_types::PexusError::Config(
+                            "该 provider 未定义凭证引用".into(),
+                        ));
+                    }
+                    match rt.key_provider.set(&reference, &secret) {
+                        Ok(()) => println!("✓ 已写入系统钥匙串: {reference}"),
+                        Err(e) => {
+                            // 会话缓存已让当前流程可用；仅持久保存失败。
+                            println!("⚠ 本会话已生效，但系统钥匙串持久保存失败: {e}");
+                            println!("  提示：可用 `pexus auth env {provider}` 查看环境变量方式长期配置。");
+                        }
+                    }
+                } else {
+                    // 未给 key：仅校验现有来源（环境变量或已存 keyring）。
+                    let status = rt.auth_status();
+                    let found = status["providers"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().find(|p| p["id"] == provider))
+                        .map(|p| p["configured"].as_bool().unwrap_or(false))
+                        .unwrap_or(false);
+                    if !found {
+                        return Err(pexus_types::PexusError::Config(format!(
+                            "未提供 key 且未检测到现有凭证。用 --stdin 传入，或先设置环境变量 {}",
+                            pexus_keyring::env_var_for_reference(&reference).unwrap_or_default()
+                        )));
+                    }
+                    println!("✓ 沿用已配置凭证: {provider}");
+                }
+
+                // 3) 确保 provider 已进入 router（生产后端已预载，重复 add 幂等忽略）。
+                let _ = rt.model.add_provider(preset.clone());
+
+                if no_probe {
+                    println!("✓ 已跳过探测（--no-probe）");
+                    return Ok(());
+                }
+
+                // 4) 探测 → 设为默认 → 加白名单（set_default 内部强制探测成功）。
+                let probe = rt.model.probe(&provider, &chosen_model)?;
+                if !probe.ok {
+                    return Err(pexus_types::PexusError::Config(format!(
+                        "探测失败({:?})，未设为默认。HTTP={:?}",
+                        probe.failure, probe.http_status
+                    )));
+                }
+                rt.model.set_default(&provider, &chosen_model)?;
+                rt.model.allow(&format!("{provider}:{chosen_model}"))?;
+                println!("✓ 探测通过，已设为默认并加入白名单: {provider}:{chosen_model}");
+
+                // 5) 只打印脱敏指纹，绝不回显 key 明文。
+                let status = rt.auth_status();
+                if let Some(p) = status["providers"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|p| p["id"] == provider))
+                {
+                    println!("  来源={} 指纹={}", p["source"], p["fingerprint"]);
+                }
+            }
+            AuthAction::Remove { provider } => {
+                let reference = format!("keyring://pexus/{provider}");
+                rt.key_provider.delete(&reference)?;
+                println!("✓ 已删除凭证: {reference}（若曾设环境变量，请自行 unset）");
+            }
+        },
+        Commands::Benchmark { action } => match action {
+            BenchmarkAction::List => println!("{}", rt.benchmark.list().join("\n")),
+            BenchmarkAction::Run { suite } => {
+                let r = rt
+                    .benchmark
+                    .run(&suite, &pexus_benchmark::BenchmarkConfig::default())?;
+                println!("{}", serde_json::to_string_pretty(&r).unwrap());
+            }
+            BenchmarkAction::Compare { suite } => {
+                let c = rt.benchmark.compare(&suite)?;
+                println!("{}", serde_json::to_string_pretty(&c).unwrap());
+            }
+            BenchmarkAction::Export { suite } => println!("{}", rt.benchmark.export(&suite)?),
+        },
+        Commands::Unifychat { action } => match action {
+            UnifychatAction::Detect { path } => {
+                println!("{:?}", pexus_unifychat::detect(&path)?);
+            }
+            UnifychatAction::Import {
+                source,
+                path,
+                dry_run,
+                yes,
+            } => {
+                let src = ChatSource::parse(&source)
+                    .ok_or_else(|| pexus_types::PexusError::Config("未知来源".into()))?;
+                if dry_run || !yes {
+                    // 人性化默认：先给出可读预览，避免"一条命令悄悄写入"或"静默确认"。
+                    let preview = rt.unifychat.preview(src, &path)?;
+                    println!("导入预览 · {}", preview.path);
+                    println!("  来源        : {}", preview.source.as_str());
+                    println!(
+                        "  会话/消息   : {} / {}",
+                        preview.conversation_count, preview.message_count
+                    );
+                    println!("  已导入(跳过): {}", preview.already_imported);
+                    if preview.sensitive_fields.is_empty() {
+                        println!("  敏感字段    : 未发现");
+                    } else {
+                        println!(
+                            "  敏感字段    : {}（写入时自动脱敏）",
+                            preview.sensitive_fields.join(", ")
+                        );
+                    }
+                    if !yes {
+                        println!("\n确认导入请加 --yes；仅查看预览无需改动。");
+                    }
+                    println!("\n{}", serde_json::to_string_pretty(&preview).unwrap());
+                } else {
+                    let p = rt.unifychat.import(src, &path, false, true)?;
+                    println!(
+                        "导入完成 · {}：{} 会话 / {} 消息",
+                        p.path, p.conversation_count, p.message_count
+                    );
+                }
+            }
+            UnifychatAction::Sync { source } => {
+                let src = ChatSource::parse(&source)
+                    .ok_or_else(|| pexus_types::PexusError::Config("未知来源".into()))?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&rt.unifychat.sync(src, None)?).unwrap()
+                );
+            }
+            UnifychatAction::Status => println!(
+                "{}",
+                serde_json::to_string_pretty(&rt.unifychat.status()).unwrap()
+            ),
+        },
+        Commands::Remote { action } => match action {
+            RemoteAction::List => println!(
+                "{}",
+                serde_json::to_string_pretty(&rt.remote.targets()).unwrap()
+            ),
+            RemoteAction::Exec { target, command } => {
+                let ctx = CausationContext::root("cli", Mode::Standard);
+                let r = rt.remote.exec(&target, &command, None, 5_000, &ctx)?;
+                println!("{}", serde_json::to_string_pretty(&r).unwrap());
+            }
+            RemoteAction::Disconnect { target } => {
+                rt.remote
+                    .disconnect(&target, &CausationContext::default())?;
+            }
+        },
+        Commands::Forge { action } => match action {
+            ForgeAction::Draft { intent } => {
+                let d = rt.forge.draft(intent, "model:cli")?;
+                println!("{}", serde_json::to_string_pretty(&d).unwrap());
+            }
+            ForgeAction::Test { id } => {
+                let d = rt.forge.test(&id)?;
+                println!("{}", serde_json::to_string_pretty(&d).unwrap());
+            }
+            ForgeAction::Present { id } => println!(
+                "{}",
+                serde_json::to_string_pretty(&rt.forge.present(&id)?).unwrap()
+            ),
+            ForgeAction::Install { id } => {
+                let g = rt.forge.approve_and_install(&id)?;
+                println!("installed {}", g.id);
+            }
+        },
+        Commands::Mcp { transport } => {
+            let bridge = Bridge::new(rt.clone(), None);
+            match transport {
+                McpTransport::Stdio => bridge.serve_stdio()?,
+                McpTransport::Http { port } => {
+                    println!(" listening on 127.0.0.1:{port}");
+                    bridge.serve_loopback(port)?;
+                }
+            }
+        }
+        Commands::Halt { reason } => {
+            rt.halt(reason.as_deref().unwrap_or("cli halt"))?;
+            println!("halted");
+        }
+    }
+    Ok(())
+}

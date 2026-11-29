@@ -1,0 +1,12 @@
+[package]
+name = "pexus-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+pexus-types = { workspace = true }
+
+[build-dependencies]
+cc = { workspace = true }

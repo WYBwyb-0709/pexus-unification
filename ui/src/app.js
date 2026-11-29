@@ -1,0 +1,463 @@
+// 视图交互逻辑：事件绑定 + 状态同步，虚拟列表窗口由 WASM 计算。
+// 生产要点：RPC 用 requestId 防乱序、i18n 驱动全部文案、主题/语言持久化。
+(function () {
+  'use strict';
+
+  const I18n = window.PexusI18n;
+  const SOURCES = ['dsh', 'workbuddy', 'codebuddy', 'trae', 'opencode', 'cloud'];
+
+  const state = {
+    session: 'ui', mode: 'standard', theme: 'dark',
+    tools: [], events: [], filter: '', subagents: [],
+    unify: null, models: [], online: false, credentials: [],
+  };
+
+  let requestSeq = 0;
+  const $ = (id) => document.getElementById(id);
+  const t = (key, ...args) => I18n.t(key, ...args);
+
+  function setStatus(text, kind) {
+    $('status-text').textContent = text;
+    const dot = document.querySelector('.status__dot');
+    dot.style.background = kind === 'error' ? 'var(--px-danger)'
+      : kind === 'warn' ? 'var(--px-warning)' : 'var(--px-success)';
+  }
+
+  function toast(message, kind) {
+    const el = document.createElement('div');
+    el.className = 'toast' + (kind ? ' toast--' + kind : '');
+    el.textContent = message;
+    $('toast-stack').append(el);
+    setTimeout(() => el.remove(), 3600);
+  }
+
+  async function rpc(method, params) {
+    const id = ++requestSeq;
+    const body = {
+      jsonrpc: '2.0', id, method,
+      params: Object.assign({ session: state.session, mode: state.mode }, params || {}),
+    };
+    try {
+      const res = await fetch('/mcp', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const json = await res.json();
+      if (id !== requestSeq && method !== 'tools/call') return null;
+      state.online = true;
+      return json.result || {};
+    } catch (_) {
+      if (!state.online) setStatus(t('status.offline'), 'warn');
+      return null;
+    }
+  }
+
+  function empty(container, key) {
+    const el = document.createElement('div');
+    el.className = 'empty';
+    const icon = document.createElement('div');
+    icon.className = 'empty__icon'; icon.setAttribute('aria-hidden', 'true'); icon.textContent = '◇';
+    const label = document.createElement('div'); label.textContent = t(key);
+    el.append(icon, label);
+    container.replaceChildren(el);
+  }
+
+  // ---------- 主题与语言 ----------
+  function applyTheme(theme) {
+    state.theme = theme;
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem('pexus.theme', theme);
+    $('theme-label').textContent = t(theme === 'dark' ? 'nav.theme.dark' : 'nav.theme.light');
+    $('theme-icon').textContent = theme === 'dark' ? '◐' : '☀';
+    if (window.PexusMotion && window.PexusMotion.redrawChart) window.PexusMotion.redrawChart();
+  }
+
+  function toggleTheme() {
+    applyTheme(state.theme === 'dark' ? 'light' : 'dark');
+    toast(t('status.theme'));
+  }
+
+  function toggleLang() {
+    I18n.toggle();
+    $('lang-label').textContent = I18n.lang === 'zh' ? '中文' : 'English';
+    setStatus(t('status.lang'));
+    renderTools(); renderSubagents(); renderUnifyChat(); renderEvents();
+  }
+
+  // ---------- 工具面板 ----------
+  /// 依据工具 schema 生成可直接编辑的参数模板，减少手写 JSON 的负担。
+  /// 只处理 JSON Schema 的 type 字段；未知类型退化为空字符串。
+  function argumentTemplate(tool) {
+    const schema = tool && tool.schema;
+    const params = schema && schema.parameters;
+    const props = params && params.properties && typeof params.properties === 'object'
+      ? params.properties : null;
+    if (!props) return '{}';
+    const sample = (spec) => {
+      const type = spec && spec.type;
+      switch (type) {
+        case 'string': return '';
+        case 'number': case 'integer': return 0;
+        case 'boolean': return false;
+        case 'array': return [];
+        case 'object': return {};
+        default: return '';
+      }
+    };
+    const out = {};
+    // 必填项优先，再补可选属性；保持 schema 声明顺序。
+    Object.keys(props).forEach((k) => { out[k] = sample(props[k]); });
+    return JSON.stringify(out, null, 2);
+  }
+
+  async function refreshTools() {
+    const result = await rpc('tools/list', {});
+    if (!result) { renderTools(); return; }
+    const tools = Array.isArray(result.tools) ? result.tools : [];
+    if (tools.length) state.tools = tools;
+    renderTools();
+  }
+
+  function renderTools() {
+    const q = state.filter.trim().toLowerCase();
+    const filtered = state.tools.filter((tool) => {
+      if (!q) return true;
+      const desc = (tool.schema && tool.schema.description) || tool.description || '';
+      return tool.name.toLowerCase().includes(q) || String(desc).toLowerCase().includes(q);
+    });
+    $('tool-count').textContent = String(filtered.length);
+    const list = $('tool-list');
+    if (!filtered.length) { empty(list, 'empty.tools'); return; }
+    const viewport = 320, itemHeight = 38;
+    const [start, end] = window.PexusWasm.ready
+      ? window.PexusWasm.virtualWindow(filtered.length, list.scrollTop, itemHeight, viewport)
+      : [0, Math.min(filtered.length, 12)];
+    const frag = document.createDocumentFragment();
+    for (let i = start; i < end; i++) {
+      const toolItem = filtered[i];
+      const row = document.createElement('div');
+      row.className = 'tool-item';
+      row.setAttribute('role', 'listitem');
+      const name = document.createElement('span');
+      name.className = 'tool-item__name';
+      name.textContent = toolItem.name;
+      const writable = String(toolItem.side_effect || '').includes('write');
+      const tag = document.createElement('span');
+      tag.className = 'tool-item__tag' + (writable ? ' tool-item__tag--write' : '');
+      tag.textContent = t(writable ? 'tag.write' : (toolItem.core ? 'tag.core' : 'tag.read'));
+      row.append(name, tag);
+      row.addEventListener('click', () => {
+        $('call-name').value = toolItem.name;
+        const template = argumentTemplate(toolItem);
+        $('call-args').value = template;
+        setStatus(t('status.template', toolItem.name));
+        // 把用户注意力带到控制台，点选后即可改参数并调用。
+        if ($('call-name').scrollIntoView) {
+          $('call-name').scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }
+      });
+      frag.append(row);
+    }
+    list.replaceChildren(frag);
+  }
+
+  // ---------- 调用控制台 ----------
+  async function callTool(name, args) {
+    if (!name) { toast(t('field.error'), 'error'); return; }
+    setStatus(t('status.calling'));
+    const result = await rpc('tools/call', { name, arguments: args });
+    const out = $('call-result');
+    if (!result) {
+      out.textContent = t('error.backend');
+      setStatus(t('error.backend'), 'error');
+      toast(t('error.backend'), 'error');
+      return;
+    }
+    out.textContent = JSON.stringify(result, null, 2);
+    if (result.isError) {
+      // 工具返回 isError 时给出醒目的可读提示，而不是让用户读原始 JSON。
+      const msg = (result.content && result.content[0] && result.content[0].text) || t('status.error');
+      setStatus(t('status.call.error', msg), 'error');
+      toast(t('status.call.error', msg), 'error');
+    } else {
+      setStatus(t('status.called'), undefined);
+    }
+    state.events.push({ type: 'tool_call', name, at: Date.now() });
+    renderEvents();
+  }
+
+  // ---------- 因果账本 ----------
+  function renderEvents() {
+    const recent = state.events.slice(-24);
+    $('event-count').textContent = String(state.events.length);
+    const list = $('ledger-list');
+    if (!recent.length) { empty(list, 'empty.events'); }
+    else {
+      list.innerHTML = recent.map((e) =>
+        `<div class="event-item">${new Date(e.at).toLocaleTimeString()} · ${e.type} · ${e.name || ''}</div>`
+      ).join('');
+    }
+    if (window.PexusMotion && window.PexusMotion.drawChart) {
+      const buckets = 24;
+      const density = new Array(buckets).fill(0);
+      state.events.forEach((_, i) => { density[Math.min(buckets - 1, Math.floor(i / 2))] += 1; });
+      window.PexusMotion.drawChart(density);
+    }
+  }
+
+  // ---------- SubAgent ----------
+  async function refreshSubagents() {
+    const result = await rpc('subagents/list', {});
+    if (!result) { renderSubagents(); return; }
+    state.subagents = Array.isArray(result.subagents) ? result.subagents : [];
+    renderSubagents();
+  }
+
+  function renderSubagents() {
+    const list = $('subagent-list');
+    $('subagent-count').textContent = String(state.subagents.length);
+    if (!state.subagents.length) { empty(list, 'empty.subagents'); return; }
+    const frag = document.createDocumentFragment();
+    state.subagents.slice().reverse().forEach((agent) => {
+      const card = document.createElement('div');
+      card.className = 'card';
+      card.setAttribute('role', 'listitem');
+      card.innerHTML = '<div class="card__head"><span class="card__title"></span><span class="card__state"></span></div><div class="card__meta"></div>';
+      card.querySelector('.card__title').textContent = String(agent.id || '').slice(0, 8);
+      const stateValue = String(agent.state || '').toLowerCase();
+      const known = ['spawning', 'running', 'completed', 'cancelled', 'failed'].includes(stateValue);
+      const stateEl = card.querySelector('.card__state');
+      stateEl.textContent = known ? t('state.subagent.' + stateValue) : String(agent.state || '');
+      stateEl.classList.add('card__state--' + stateValue);
+      card.querySelector('.card__meta').textContent =
+        (agent.model ? agent.model + ' · ' : '') +
+        (agent.depth !== undefined ? 'depth ' + agent.depth + ' · ' : '') +
+        (agent.created_at_ms ? new Date(agent.created_at_ms).toLocaleString() : '');
+      frag.append(card);
+    });
+    list.replaceChildren(frag);
+  }
+
+  async function spawnSubagent(task) {
+    const payload = { task };
+    const model = $('spawn-model').value;
+    if (model) payload.model = model;
+    payload.depth = Number($('spawn-depth').value) || 0;
+    const result = await rpc('subagents/spawn', payload);
+    if (result && result.subagent) {
+      toast(t('status.spawned'), 'success');
+      state.events.push({ type: 'subagent_spawn', name: String(result.subagent.id || '').slice(0, 8), at: Date.now() });
+      renderEvents();
+    } else toast(t('field.error'), 'error');
+    await refreshSubagents();
+  }
+
+  // ---------- UnifyChat ----------
+  async function refreshUnifyChat() {
+    const result = await rpc('unifychat/status', {});
+    if (!result) {
+      state.unify = null;
+      state.unifyOffline = true;
+      renderUnifyChat();
+      return;
+    }
+    state.unifyOffline = false;
+    state.unify = result;
+    const models = await rpc('model/providers', {});
+    if (models && Array.isArray(models.models)) {
+      state.models = models.models.filter((m) => m.includes(':'));
+      updateModelOptions();
+    }
+    // 凭证状态独立拉取，失败不影响主面板。
+    try {
+      const auth = await rpc('auth/status', {});
+      state.credentials = auth && Array.isArray(auth.providers) ? auth.providers : [];
+    } catch (_) {
+      state.credentials = [];
+    }
+    renderCredentials();
+    renderUnifyChat();
+  }
+
+  function renderCredentials() {
+    const list = $('credential-list');
+    if (!list) return;
+    list.replaceChildren();
+    const creds = state.credentials || [];
+    if (!creds.length) {
+      empty(list, state.online ? 'empty.credentials' : 'status.offline');
+      return;
+    }
+    creds.forEach((c) => {
+      const row = document.createElement('div');
+      row.className = 'credential-row';
+      const sourceKey = 'credential.source.' + (c.source || 'missing');
+      const sourceText = t(sourceKey);
+      const name = document.createElement('span');
+      name.className = 'credential-name';
+      name.textContent = c.id || '?';
+      const badge = document.createElement('span');
+      badge.className = 'credential-badge' + (c.configured ? ' is-ok' : '');
+      badge.textContent = sourceText;
+      const fp = document.createElement('span');
+      fp.className = 'credential-fp';
+      fp.textContent = c.fingerprint || '—';
+      row.append(name, badge, fp);
+      list.append(row);
+    });
+  }
+
+  function updateModelOptions() {
+    const select = $('spawn-model');
+    const current = select.value;
+    select.replaceChildren();
+    const opt = document.createElement('option');
+    opt.value = ''; opt.textContent = 'model: default';
+    select.append(opt);
+    state.models.slice(0, 16).forEach((m) => {
+      const o = document.createElement('option');
+      o.value = m.split(':').slice(1).join(':'); o.textContent = m;
+      select.append(o);
+    });
+    select.value = current;
+  }
+
+  function renderUnifyChat() {
+    const strip = $('unifychat-stats');
+    const list = $('unifychat-list');
+    if (!state.unify) { empty(list, state.online ? 'field.loading' : 'status.offline'); return; }
+    const bySource = state.unify.by_source || {};
+    strip.replaceChildren();
+    [['conversations', state.unify.conversations], ['messages', state.unify.messages],
+     ['sources', Object.keys(bySource).length]].forEach(([key, value]) => {
+      const el = document.createElement('div');
+      el.className = 'stat';
+      el.textContent = t('field.' + key);
+      const b = document.createElement('b');
+      b.textContent = String(value || 0);
+      el.append(b);
+      strip.append(el);
+    });
+    $('unifychat-source-count').textContent = String(Object.keys(bySource).length);
+    const sources = SOURCES.map((id) => ({ id, count: bySource[id] || 0 }));
+    if (!sources.some((s) => s.count > 0)) { empty(list, 'empty.unifychat'); }
+    else {
+      const frag = document.createDocumentFragment();
+      sources.filter((s) => s.count > 0).forEach((s) => {
+        const card = document.createElement('div');
+        card.className = 'card';
+        card.setAttribute('role', 'listitem');
+        card.innerHTML = '<div class="card__head"><span class="card__title"></span><span class="card__state card__state--completed"></span></div>';
+        card.querySelector('.card__title').textContent = t('source.' + s.id);
+        card.querySelector('.card__state').textContent = s.count;
+        const btn = document.createElement('button');
+        btn.className = 'secondary btn-icon';
+        btn.style.marginTop = '8px';
+        btn.textContent = t('action.sync');
+        btn.addEventListener('click', async () => {
+          setStatus(t('status.loading'));
+          await rpc('unifychat/sync', { source: s.id });
+          setStatus(t('status.synced'), 'success');
+          toast(t('status.synced'), 'success');
+          await refreshUnifyChat();
+        });
+        card.append(btn);
+        frag.append(card);
+      });
+      list.replaceChildren(frag);
+    }
+  }
+
+  // ---------- 模式 / 快捷键 ----------
+  function setMode(mode) {
+    state.mode = mode;
+    document.documentElement.dataset.mode = mode;
+    document.querySelectorAll('.mode-btn').forEach((b) => {
+      b.setAttribute('aria-pressed', String(b.dataset.modeTarget === mode));
+    });
+    if (window.PexusMotion) window.PexusMotion.setMode(mode);
+    setStatus(t('status.mode', mode));
+    refreshTools();
+    rpc('pexus/mode', { target: mode });
+  }
+
+  function bindShortcuts() {
+    document.addEventListener('keydown', (e) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'k') {
+        e.preventDefault(); $('tool-search').focus(); $('tool-search').select();
+      } else if (mod && e.key.toLowerCase() === 'r') {
+        e.preventDefault(); refreshTools(); refreshSubagents(); refreshUnifyChat();
+        toast(t('action.refresh'));
+      } else if (mod && e.key === '.') {
+        e.preventDefault(); halt();
+      } else if (e.key === 'Escape') {
+        $('toast-stack').replaceChildren();
+      }
+    });
+  }
+
+  async function halt() {
+    await rpc('pexus/halt', {});
+    setStatus(t('status.halted'), 'error');
+    toast(t('status.halted'), 'error');
+  }
+
+  // ---------- 绑定与启动 ----------
+  function bind() {
+    document.querySelectorAll('.mode-btn').forEach((btn) => {
+      btn.addEventListener('click', () => setMode(btn.dataset.modeTarget));
+    });
+    $('lang-btn').addEventListener('click', toggleLang);
+    $('theme-btn').addEventListener('click', toggleTheme);
+    $('tool-search').addEventListener('input', (e) => { state.filter = e.target.value; renderTools(); });
+    $('tool-list').addEventListener('scroll', renderTools);
+    $('tools-refresh').addEventListener('click', refreshTools);
+    $('subagents-refresh').addEventListener('click', refreshSubagents);
+    $('unifychat-refresh').addEventListener('click', refreshUnifyChat);
+    $('call-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      let args;
+      try { args = JSON.parse($('call-args').value); }
+      catch (_) { toast(t('error.args'), 'error'); setStatus(t('error.args'), 'error'); return; }
+      callTool($('call-name').value.trim(), args);
+    });
+    $('spawn-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const task = $('spawn-task').value.trim();
+      if (!task) return;
+      spawnSubagent(task);
+      $('spawn-task').value = '';
+    });
+    $('halt-btn').addEventListener('click', halt);
+    bindShortcuts();
+    I18n.onChange(() => {
+      $('lang-label').textContent = I18n.lang === 'zh' ? '中文' : 'English';
+      $('theme-label').textContent = t(state.theme === 'dark' ? 'nav.theme.dark' : 'nav.theme.light');
+      setStatus(t('status.ready'));
+    });
+  }
+
+  async function boot() {
+    I18n.init();
+    const savedTheme = localStorage.getItem('pexus.theme');
+    applyTheme(savedTheme === 'light' || savedTheme === 'dark' ? savedTheme : 'dark');
+    $('lang-label').textContent = I18n.lang === 'zh' ? '中文' : 'English';
+    $('session-info').textContent = 'session: ' + state.session;
+    $('session-name').textContent = 'session: ' + state.session;
+    bind();
+    if (window.PexusPerf) window.PexusPerf.start();
+    await window.PexusWasm.init();
+    if (window.PexusMotion) await window.PexusMotion.start();
+    renderTools(); renderEvents(); renderSubagents();
+    setStatus(t('status.loading'));
+    await refreshTools();
+    await refreshSubagents();
+    await refreshUnifyChat();
+    setStatus(t('status.ready'));
+    toast(t('toast.welcome'));
+  }
+
+  document.addEventListener('DOMContentLoaded', boot);
+})();

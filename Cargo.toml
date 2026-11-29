@@ -1,0 +1,82 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/pexus-types",
+    "crates/pexus-core",
+    "crates/pexus-policy",
+    "crates/pexus-ledger",
+    "crates/pexus-mirror",
+    "crates/pexus-subagent",
+    "crates/pexus-ask",
+    "crates/pexus-model",
+    "crates/pexus-benchmark",
+    "crates/pexus-plugin",
+    "crates/pexus-forge",
+    "crates/pexus-compat",
+    "crates/pexus-unifychat",
+    "crates/pexus-remote",
+    "crates/pexus-bridge",
+    "crates/pexus-runtime",
+    "crates/pexus-motion",
+    "crates/pexus-cli",
+    "crates/pexus-sys",
+    "crates/pexus-keyring",
+    "crates/pexus-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+pexus-types = { path = "crates/pexus-types" }
+pexus-core = { path = "crates/pexus-core" }
+pexus-policy = { path = "crates/pexus-policy" }
+pexus-ledger = { path = "crates/pexus-ledger" }
+pexus-mirror = { path = "crates/pexus-mirror" }
+pexus-subagent = { path = "crates/pexus-subagent" }
+pexus-ask = { path = "crates/pexus-ask" }
+pexus-model = { path = "crates/pexus-model" }
+pexus-benchmark = { path = "crates/pexus-benchmark" }
+pexus-plugin = { path = "crates/pexus-plugin" }
+pexus-forge = { path = "crates/pexus-forge" }
+pexus-compat = { path = "crates/pexus-compat" }
+pexus-unifychat = { path = "crates/pexus-unifychat" }
+pexus-remote = { path = "crates/pexus-remote" }
+pexus-bridge = { path = "crates/pexus-bridge" }
+pexus-runtime = { path = "crates/pexus-runtime" }
+pexus-keyring = { path = "crates/pexus-keyring" }
+pexus-desktop = { path = "crates/pexus-desktop" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+parking_lot = "0.12"
+aes-gcm = "0.10"
+ureq = { version = "2", features = ["json"] }
+cc = "1"
+russh = "0.65"
+russh-sftp = "4"
+rquickjs = "0.14"
+tray-icon = "0.27"
+winit = "0.30"
+rusqlite = { version = "0.43", features = ["bundled"] }
+keyring = "3"
+eframe = "0.37"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1

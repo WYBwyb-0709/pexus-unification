@@ -1,0 +1,69 @@
+/* 设计 token → CSS 变量（构建期生成原子类的输入）。
+   分层约定：主题管明暗，模式只管强调色，两者互不覆盖。 */
+:root {
+  --px-radius: 10px;
+  --px-radius-lg: 16px;
+  --px-gap: 16px;
+  --px-gap-sm: 8px;
+  --px-transition: 220ms;
+  --px-font: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  --px-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  /* 原子色板（不随主题变化） */
+  --px-plasma-violet: #5B0FCF;
+  --px-plasma-glow: #8B5CF6;
+  --px-horizon-light: #B69CFF;
+  --px-danger: #EF4444;
+  --px-warning: #F59E0B;
+  --px-success: #22C55E;
+  --px-info: #38BDF8;
+
+  /* 模式强调色默认值 */
+  --px-accent: var(--px-plasma-violet);
+  --px-accent-2: var(--px-plasma-glow);
+}
+
+/* ---------- 主题层：深色 ---------- */
+:root[data-theme="dark"] {
+  --px-bg: #0B0616;
+  --px-bg-deep: #07030D;
+  --px-surface: #17102A;
+  --px-surface-2: #1E1537;
+  --px-surface-3: #261B47;
+  --px-text: #F3EDFF;
+  --px-text-muted: #A99BC8;
+  --px-border: #3A2A5E;
+  --px-border-soft: #2A1D47;
+  --px-shadow: 0 18px 48px rgba(0, 0, 0, .45);
+  --px-accent-contrast: #FFFFFF;
+  --px-grid-line: rgba(182, 156, 255, .07);
+  color-scheme: dark;
+}
+
+/* ---------- 主题层：浅色 ---------- */
+:root[data-theme="light"] {
+  --px-bg: #F6F3FC;
+  --px-bg-deep: #EDE8F8;
+  --px-surface: #FFFFFF;
+  --px-surface-2: #F9F7FE;
+  --px-surface-3: #F1ECFB;
+  --px-text: #1C1330;
+  --px-text-muted: #6E6188;
+  --px-border: #D9CFF0;
+  --px-border-soft: #EAE3F7;
+  --px-shadow: 0 12px 36px rgba(58, 42, 94, .12);
+  --px-accent-contrast: #FFFFFF;
+  --px-grid-line: rgba(91, 15, 207, .06);
+  color-scheme: light;
+}
+
+/* ---------- 模式层：仅强调色 ---------- */
+html[data-mode="standard"] { --px-accent: #7C5CFF; --px-accent-2: #A78BFA; }
+html[data-mode="ptc"]      { --px-accent: #6366F1; --px-accent-2: #818CF8; }
+html[data-mode="creative"] { --px-accent: #C026D3; --px-accent-2: #E879F9; }
+html[data-mode="benchmark"]{ --px-accent: #475569; --px-accent-2: #94A3B8; }
+
+/* 浅色主题下的强调色对比度微调 */
+:root[data-theme="light"][data-mode="standard"] { --px-accent: #6D28D9; }
+:root[data-theme="light"][data-mode="ptc"] { --px-accent: #4F46E5; }
+:root[data-theme="light"][data-mode="creative"] { --px-accent: #A21CAF; }

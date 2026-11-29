@@ -1,0 +1,29 @@
+[package]
+name = "pexus-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pexus-types = { workspace = true }
+pexus-keyring = { workspace = true }
+pexus-core = { workspace = true }
+pexus-policy = { workspace = true }
+pexus-ledger = { workspace = true }
+pexus-mirror = { workspace = true }
+pexus-subagent = { workspace = true }
+pexus-ask = { workspace = true }
+pexus-model = { workspace = true }
+pexus-benchmark = { workspace = true }
+pexus-plugin = { workspace = true }
+pexus-forge = { workspace = true }
+pexus-compat = { workspace = true }
+pexus-unifychat = { workspace = true }
+pexus-remote = { workspace = true }
+pexus-bridge = { workspace = true }
+parking_lot = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+
+[dev-dependencies]
+ureq = { workspace = true }
