@@ -6,11 +6,26 @@
   const I18n = window.PxMeshI18n;
   const t = (k, ...a) => I18n.t(k, ...a);
 
-  // 后端地址：URL ?api= 优先，其次 localStorage，默认同源 /mcp。
-  let apiBase = new URLSearchParams(location.search).get('api')
-    || localStorage.getItem('px-mesh-api') || '/mcp';
-  if (apiBase !== '/mcp') localStorage.setItem('px-mesh-api', apiBase);
-  const endpoint = apiBase === '/mcp' ? '/mcp' : apiBase.replace(/\/$/, '') + '/mcp';
+  // [v0.5.0 High] RPC 端点安全：仅允许同源地址，禁止 URL ?api= 静默劫持。
+  // 风险：诱导点击 ?api=https://evil 会把 mesh/send 明文、mesh/identity 身份外发，
+  // 且旧实现写入 localStorage 长期生效。现在跨源一律拒绝并回退同源 /mcp。
+  function sanitizeApiBase(raw) {
+    if (!raw) return '/mcp';
+    try {
+      const u = new URL(raw, location.href);
+      // 只允许同源；相对路径（/mcp、/foo）天然同源。
+      if (u.origin !== location.origin) return '/mcp';
+      // 规范化为同源路径，禁止 userinfo 等混淆。
+      if (u.username || u.password) return '/mcp';
+      return u.pathname.replace(/\/$/, '') || '';
+    } catch (_) {
+      return '/mcp';
+    }
+  }
+  // URL ?api= 不再持久化（防止一次性诱导链接永久劫持）；仅手动设置才写入 localStorage。
+  const fromUrl = new URLSearchParams(location.search).get('api');
+  let apiBase = sanitizeApiBase(fromUrl || localStorage.getItem('px-mesh-api') || '/mcp');
+  const endpoint = apiBase === '/' ? '/mcp' : apiBase + '/mcp';
 
   let seq = 0;
   let online = false;
@@ -264,8 +279,14 @@
       applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
     });
     $('settings-btn').addEventListener('click', () => {
-      const api = prompt('后端地址（http://host:port 或 /mcp）', apiBase);
-      if (api) { apiBase = api; localStorage.setItem('px-mesh-api', api); location.reload(); }
+      const api = prompt('后端地址（同源 http(s)://host:port 或 /mcp）', apiBase);
+      if (!api) return;
+      const safe = sanitizeApiBase(api);
+      if (safe === '/mcp' && new URL(api, location.href).origin !== location.origin) {
+        toast('仅允许同源后端地址（跨源会被拒绝）', 'warn');
+        return;
+      }
+      apiBase = safe; localStorage.setItem('px-mesh-api', apiBase); location.reload();
     });
     $('new-btn').addEventListener('click', openSheet);
     $('back-btn').addEventListener('click', closeThread);

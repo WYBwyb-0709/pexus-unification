@@ -364,3 +364,47 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 - CLI `--json` 当前覆盖信息型命令（status / mesh status|identity）；变更型命令仍以人类可读为主，避免误用于脚本写入。
 
 **验收**：`scripts/verify.sh` 全绿；workspace 全量测试通过；headless Chrome 账本溯源 6/6；`cargo fmt --all -- --check` 通过；发布前密钥扫描无真实密钥。
+
+---
+
+## 18.22 v0.5.0：MCP 2026-07-28 协议对齐 + 三路严格审查加固
+
+本轮先联网调研 MCP `2026-07-28` 规范（史上最大修订：无状态核心、W3C Trace Context、错误分层、缓存语义、JSON Schema 2020-12）与 2026 Agent 工具设计最佳实践，再并行展开三路严格代码审查（协议/核心、UnifyChat/账本、Mesh/前端），按 TDD 逐项修复。
+
+### 调研结论（规范条款 → 落地）
+
+| 规范/实践 | 要求 | 落地 |
+| --- | --- | --- |
+| SEP-414 Trace Context | `_meta.traceparent/tracestate/baggage` 键名固定，trace-id 串联单 span tree | Bridge 解析 `_meta`，traceparent trace-id 作为 correlation_id 并在响应顶层/结果 `_meta` 回显 |
+| 错误分层 | 协议错误走顶层 JSON-RPC error（-32601/-32602），工具业务错误走 `result.isError` | 未知方法改 -32601；非法工具名 -32602；急停 -32000；模式确认缺失走 isError + 可操作建议 |
+| SEP-2549 缓存语义 | list 结果带 `resultType`/`ttlMs`/`cacheScope` | `tools/list` 返回 `resultType:complete`、`ttlMs:300000`、`cacheScope:public` |
+| 版本协商 | 客户端声明版本则协商 | `initialize` 协议版本升 `2026-07-28`，回显客户端声明版本 |
+| 工具名约束 | 1..128，仅 `[A-Za-z0-9_.-]` | `valid_tool_name` 校验，非法名走 -32602 |
+| 工具设计清单 | 描述写场景、参数用枚举、错误带修改建议、副作用幂等 | 既有 `when_to_use`/`examples`/`side_effect_hint` + 本轮 confirm 显式化 |
+
+### 三路审查修复（真实缺陷）
+
+| 级别 | 缺陷 | 修复 | 验证 |
+| --- | --- | --- | --- |
+| Critical | 请求 `params.mode` 覆盖会话真实模式，PTC 会话可伪造 `mode:standard` 绕过 `tool.enable` 门禁 | 授权模式恒取 `current_mode(session)`，忽略请求声明 | `request_mode_cannot_override_session_mode` RED→GREEN |
+| High | `pexus/mode` 硬编码 `confirm:true`，无需确认切入 Creative/Benchmark | confirm 由调用方显式传入，缺省 false | `mode_switch_requires_explicit_confirm` |
+| High | HTTP/WS 入口 `tools/list` 等在急停后仍执行（仅 call_tool 判 halted） | `handle()` 统一拦截，非控制面方法一律 -32000 | `rpc_halt_forwards_to_handler`（协议错误层） |
+| High | 账本 `open()` 用 `!hash.is_empty()` 短路绕过校验，且不校验 prev_hash 连续性 | 新增 `verify_event_link` 严格校验 hash 非空/重算一致/prev_hash 连续，open 与测试复用 | `verify_event_link_strict` + `open_rejects_tampered_line` |
+| High | 账本多实例各持 `last_hash` 交错 append 撕裂哈希链 | 纯 std 文件锁（create_new + 陈旧接管）+ 锁内重读磁盘真实尾 hash，append_event/append_inner 统一 | `concurrent_instances_keep_chain_intact` |
+| High | UnifyChat `import_verified` 校验哈希后 `import()` 又重新读盘，TOCTOU 仍在 | 读一次字节→校验→同一份字节写 0600 独占快照解析，消除确认→导入窗口 | 既有 `import_verified_rejects_file_changed_after_preview` 通过 |
+| High | 移动端 `?api=https://evil` 静默持久化劫持 RPC 端点，明文消息/身份外发 | `sanitizeApiBase` 仅允许同源，`?api=` 不持久化，手动设置也校验 | JS 语法门禁 + 逻辑审查 |
+| Medium | 脱敏 `replace_all` 每次重建 chars Vec（O(n²)），超 10000 次剩余明文泄露 | 重写为单遍线性扫描 + 最长匹配，所有匹配必覆盖 | `redaction_no_upper_bound_leak`（10050 组全脱敏） |
+| Medium | UnifyChat save 固定 `.json.tmp`，多进程 rename 互相覆盖 | 唯一 tmp + create_new + 0600 + sync_all 后 rename | 既有持久化测试通过 |
+| Medium | Mesh 并发 flush 拿到同一队首，未出队者仍 `record_outgoing` 重复入库 | 仅「确实出队」者入库/计数 | e2e 13/13 |
+| Medium | Mesh 接收不校验消息时间戳，恶意 relay 重放旧消息 | `is_fresh(ts, now)` ±5 分钟窗口 | `message_freshness_window` |
+| Medium | Mesh channel 不参与签名，截获 P2P 改 channel 经 relay 重放；且接收侧以不可信 channel 做鉴权 | 明确 channel 为传输元数据（不签名、P2P→Nostr 降级复用 id），接收侧移除 channel 鉴权依赖，真实性由签名+去重保证 | `channel_is_transport_metadata_only` + e2e 13/13 |
+| Low | GUI `rpc()` 用全局 `requestSeq` 丢弃「非最新」并发请求，状态停在旧数据 | 改为每响应按自身 id 自检（fetch Promise 本就一一对应） | 静态门禁 + 逻辑审查 |
+
+### 边界与未采纳项
+
+- **SQLite 账本尾部截断检测**：能直接删 DB 行的攻击者同样能篡改独立锚点表，威胁模型不对等；哈希链已防内容篡改，WAL/事务防正常截断，故不引入锚点表。
+- **P2P 握手私钥持有证明**：投毒仅致消息发错地址（丢消息，非泄露），消息级签名+去重已保证真实性；加签名挑战属纵深防御，本轮不引入（依赖变动）。
+- **Nostr Schnorr/x-only、file ledger fsync 批量化**：沿用 v0.3 边界说明，不引入。
+- **向后兼容**：`structuredContent`/`_meta`/`resultType` 为新增字段，旧客户端忽略即可；消息签名格式仍为 v1（channel 不签名）；`initialize` 版本协商回显客户端声明值。
+
+**验收**：`scripts/verify.sh` 全绿（fmt、workspace 全量测试、WASM 24,900B、Lean 20 jobs、GUI/移动端门禁）；bridge 17/17、ledger 14/14、unifychat 25/25、mesh 单元+e2e 全绿。

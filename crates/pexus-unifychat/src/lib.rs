@@ -6,7 +6,7 @@
 pub mod formats;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::BufRead;
+use std::io::{BufRead, Write};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -24,163 +24,189 @@ use pexus_types::{new_id, PexusError, Result};
 /// 2. 每类模式循环替换**所有**匹配，而非只脱敏第一条（多条手机号/邮箱曾原样泄露）；
 /// 3. 手机号校验第二位 ∈ [3-9]，避免把 10/11/12 开头的订单号误脱敏。
 pub fn redact_text(input: &str) -> (String, Vec<String>) {
-    let mut out = input.to_string();
-    let mut found = Vec::new();
+    // [v0.5.0 Medium] 单遍线性扫描：一次遍历收集所有敏感区间（char 索引），
+    // 取最长且不重叠的匹配，再顺序输出。彻底消除旧实现的 O(n²) 字符 Vec 重建，
+    // 也没有「10_000 次上限后剩余明文原样泄露」问题——所有匹配必被覆盖。
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
+    let mut spans: Vec<(usize, usize, &'static str, &'static str)> = Vec::new(); // (start, end, label, replacement)
 
-    // 邮箱：循环替换所有匹配。
-    if replace_all(&mut out, find_email, "[EMAIL]") {
-        found.push("email".to_string());
+    let mut i = 0;
+    while i < n {
+        let mut best: Option<(usize, &'static str, &'static str)> = None; // (len, label, replacement)
+                                                                          // api_key[:=] value（最长，优先整段吃掉，避免内部 token 被二次处理）。
+        if let Some((len, label)) = match_api_key(&chars, i) {
+            best = Some((len, label, "[REDACTED_KEY]"));
+        }
+        // token 前缀。
+        if let Some((len, label)) = match_token(&chars, i) {
+            if best.map_or(true, |(b, _, _)| len > b) {
+                best = Some((len, label, "[TOKEN]"));
+            }
+        }
+        // 邮箱（含 @）。
+        if let Some((len, label)) = match_email(&chars, i) {
+            if best.map_or(true, |(b, _, _)| len > b) {
+                best = Some((len, label, "[EMAIL]"));
+            }
+        }
+        // 身份证 18 位（优先于银行卡 16-19 位）。
+        if let Some((len, label)) = match_id_card(&chars, i) {
+            if best.map_or(true, |(b, _, _)| len > b) {
+                best = Some((len, label, "[ID]"));
+            }
+        }
+        // 手机号 11 位（第二位 3-9，优先于银行卡）。
+        if let Some((len, label)) = match_phone(&chars, i) {
+            if best.map_or(true, |(b, _, _)| len > b) {
+                best = Some((len, label, "[PHONE]"));
+            }
+        }
+        // 银行卡 16-19 位。
+        if let Some((len, label)) = match_bank_card(&chars, i) {
+            if best.map_or(true, |(b, _, _)| len > b) {
+                best = Some((len, label, "[BANK]"));
+            }
+        }
+        match best {
+            Some((len, label, replacement)) => {
+                spans.push((i, i + len, label, replacement));
+                i += len; // 跳过整段，内部不再产生重叠匹配
+            }
+            None => i += 1,
+        }
     }
-    // 手机号：1[3-9]\d{9}。
-    if replace_all(&mut out, |s| find_phone(s), "[PHONE]") {
-        found.push("phone".to_string());
+
+    if spans.is_empty() {
+        return (input.to_string(), Vec::new());
     }
-    // 身份证：\d{17}[\dXx]。
-    if replace_all(&mut out, |s| find_id_card(s), "[ID]") {
-        found.push("id_card".to_string());
+    let mut out = String::with_capacity(input.len());
+    let mut found = Vec::new();
+    let mut cursor = 0;
+    for (start, end, label, replacement) in spans {
+        for c in &chars[cursor..start] {
+            out.push(*c);
+        }
+        out.push_str(replacement);
+        if !found.iter().any(|f| f == label) {
+            found.push(label.to_string());
+        }
+        cursor = end;
     }
-    // 银行卡：\d{16,19}。
-    if replace_all(&mut out, |s| find_bank_card(s), "[BANK]") {
-        found.push("bank_card".to_string());
-    }
-    // token：兼容 sk_/sk- 等前缀（Agnes 等网关用连字符）。
-    if replace_all(&mut out, |s| find_token(s), "[TOKEN]") {
-        found.push("token".to_string());
-    }
-    // api_key=... 键值对。
-    // [v0.3.0 #L1] 替换串不得包含 find_api_key 的 marker（api_key= / api_key: 等），
-    // 否则 replace_all 会反复命中自己刚写入的替换串，空转 10000 次且后续匹配全部泄露。
-    if replace_all(&mut out, find_api_key, "[REDACTED_KEY]") {
-        found.push("api_key".to_string());
+    for c in &chars[cursor..] {
+        out.push(*c);
     }
     (out, found)
 }
 
-type Finder = fn(&str) -> Option<(usize, usize)>;
+// ---- 单遍模式匹配器：在 chars 的 pos 处判定是否起始一类敏感串，返回 (char 长度, label) ----
 
-/// 反复调用 finder 替换全部匹配，直到无匹配或达到安全上限（防恶意输入导致死循环）。
-fn replace_all(out: &mut String, finder: Finder, replacement: &str) -> bool {
-    let mut hit = false;
-    for _ in 0..10_000 {
-        match finder(out) {
-            Some((start, end)) => {
-                debug_assert!(out.is_char_boundary(start) && out.is_char_boundary(end));
-                out.replace_range(start..end, replacement);
-                hit = true;
+fn digit(c: &char) -> bool {
+    c.is_ascii_digit()
+}
+
+fn match_phone(c: &[char], p: usize) -> Option<(usize, &'static str)> {
+    if p + 11 <= c.len()
+        && c[p] == '1'
+        && matches!(c[p + 1], '3'..='9')
+        && c[p + 1..p + 11].iter().all(digit)
+    {
+        Some((11, "phone"))
+    } else {
+        None
+    }
+}
+
+fn match_id_card(c: &[char], p: usize) -> Option<(usize, &'static str)> {
+    if p + 18 <= c.len()
+        && c[p..p + 17].iter().all(digit)
+        && matches!(c[p + 17], '0'..='9' | 'X' | 'x')
+    {
+        Some((18, "id_card"))
+    } else {
+        None
+    }
+}
+
+fn match_bank_card(c: &[char], p: usize) -> Option<(usize, &'static str)> {
+    if !digit(&c[p]) {
+        return None;
+    }
+    let mut len = 0;
+    while p + len < c.len() && digit(&c[p + len]) && len < 19 {
+        len += 1;
+    }
+    if (16..=19).contains(&len) {
+        Some((len, "bank_card"))
+    } else {
+        None
+    }
+}
+
+fn match_token(c: &[char], p: usize) -> Option<(usize, &'static str)> {
+    for prefix in ["github_pat_", "sk_", "sk-", "pk_", "ghp_", "gho_"] {
+        let pc: Vec<char> = prefix.chars().collect();
+        if p + pc.len() <= c.len() && c[p..p + pc.len()] == pc[..] {
+            let mut len = pc.len();
+            while p + len < c.len()
+                && (c[p + len].is_ascii_alphanumeric() || c[p + len] == '_' || c[p + len] == '-')
+            {
+                len += 1;
             }
-            None => break,
-        }
-    }
-    hit
-}
-
-/// 手机号：1 开头，第二位 3-9，其余 9 位数字，共 11 位（char 边界安全）。
-fn find_phone(s: &str) -> Option<(usize, usize)> {
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    for w in chars.windows(11) {
-        if w[0].1 == '1'
-            && matches!(w[1].1, '3'..='9')
-            && w[2..].iter().all(|(_, c)| c.is_ascii_digit())
-        {
-            return Some((w[0].0, w[10].0 + w[10].1.len_utf8()));
-        }
-    }
-    None
-}
-
-/// 身份证：17 位数字 + 末位数字/X/x，共 18 位。
-fn find_id_card(s: &str) -> Option<(usize, usize)> {
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    for w in chars.windows(18) {
-        if w[..17].iter().all(|(_, c)| c.is_ascii_digit())
-            && matches!(w[17].1, '0'..='9' | 'X' | 'x')
-        {
-            return Some((w[0].0, w[17].0 + w[17].1.len_utf8()));
-        }
-    }
-    None
-}
-
-/// 银行卡：连续 16-19 位数字（优先最长匹配）。
-fn find_bank_card(s: &str) -> Option<(usize, usize)> {
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    for len in [19usize, 18, 17, 16] {
-        for w in chars.windows(len) {
-            if w.iter().all(|(_, c)| c.is_ascii_digit()) {
-                return Some((w[0].0, w[len - 1].0 + w[len - 1].1.len_utf8()));
-            }
-        }
-    }
-    None
-}
-
-/// token：sk_/sk-/pk_/ghp_/gho_/github_pat_ 前缀 + 至少 8 位凭据字符。
-fn find_token(s: &str) -> Option<(usize, usize)> {
-    for prefix in ["sk_", "sk-", "pk_", "ghp_", "gho_", "github_pat_"] {
-        if let Some(pos) = s.find(prefix) {
-            let rest = &s[pos + prefix.len()..];
-            let take = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
-                .map(char::len_utf8)
-                .sum::<usize>();
-            if take >= 8 {
-                return Some((pos, pos + prefix.len() + take));
+            if len - pc.len() >= 8 {
+                return Some((len, "token"));
             }
         }
     }
     None
 }
 
-/// api_key[:=] value 键值对。
-fn find_api_key(s: &str) -> Option<(usize, usize)> {
+fn match_api_key(c: &[char], p: usize) -> Option<(usize, &'static str)> {
     for marker in ["api_key=", "api_key:", "api-key=", "api-key:"] {
-        if let Some(pos) = s.find(marker) {
-            let start = pos;
-            let after = pos + marker.len();
-            let rest = &s[after..];
-            let skip = rest
-                .chars()
-                .take_while(|c| c.is_whitespace())
-                .map(char::len_utf8)
-                .sum::<usize>();
-            let value_start = after + skip;
-            let take = s[value_start..]
-                .chars()
-                .take_while(|c| !c.is_whitespace())
-                .map(char::len_utf8)
-                .sum::<usize>();
-            if take > 0 {
-                return Some((start, value_start + take));
+        let mc: Vec<char> = marker.chars().collect();
+        if p + mc.len() <= c.len() && c[p..p + mc.len()] == mc[..] {
+            let mut q = p + mc.len();
+            while q < c.len() && c[q].is_whitespace() {
+                q += 1;
+            }
+            let value_start = q;
+            while q < c.len() && !c[q].is_whitespace() {
+                q += 1;
+            }
+            if q > value_start {
+                return Some((q - p, "api_key"));
             }
         }
     }
     None
 }
 
-fn find_email(s: &str) -> Option<(usize, usize)> {
-    let bytes = s.as_bytes();
-    for i in 0..bytes.len() {
-        if bytes[i] == b'@' {
-            let mut start = i;
-            while start > 0
-                && (bytes[start - 1].is_ascii_alphanumeric()
-                    || b"._%+-".contains(&bytes[start - 1]))
-            {
-                start -= 1;
-            }
-            let mut end = i + 1;
-            while end < bytes.len()
-                && (bytes[end].is_ascii_alphanumeric() || b".-".contains(&bytes[end]))
-            {
-                end += 1;
-            }
-            if end > i + 3 {
-                return Some((start, end));
-            }
-        }
+fn match_email(c: &[char], p: usize) -> Option<(usize, &'static str)> {
+    // 从 local-part 起点 p 正向匹配到 @ 再匹配域名，保证 span 起点 == 当前扫描位置，
+    // 避免旧实现从 @ 向左回溯导致 span 起点落在已扫描区、产生重叠区间越界。
+    let is_local = |x: &char| x.is_ascii_alphanumeric() || "._%+-".contains(*x);
+    if !is_local(&c[p]) {
+        return None;
     }
-    None
+    let mut q = p;
+    while q < c.len() && is_local(&c[q]) {
+        q += 1;
+    }
+    if q >= c.len() || c[q] != '@' || q == p {
+        return None;
+    }
+    let at = q;
+    q += 1;
+    while q < c.len() && (c[q].is_ascii_alphanumeric() || c[q] == '.' || c[q] == '-') {
+        q += 1;
+    }
+    let domain = &c[at + 1..q];
+    // 域名需形如 x.y：含点、点不在末尾、总长至少 3。
+    if domain.len() >= 3 && domain.contains(&'.') && *domain.last().unwrap() != '.' {
+        Some((q - p, "email"))
+    } else {
+        None
+    }
 }
 
 /// 来源识别（按文件名与内容特征）。
@@ -310,11 +336,27 @@ impl UnifyChat {
         };
         let text = serde_json::to_string(&snapshot)
             .map_err(|e| PexusError::Serialization(e.to_string()))?;
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &text)
-            .map_err(|e| PexusError::Io(format!("写入 UnifyChat 存储失败: {e}")))?;
-        std::fs::rename(&tmp, path)
-            .map_err(|e| PexusError::Io(format!("提交 UnifyChat 存储失败: {e}")))?;
+        // [v0.5.0 Medium] 唯一临时文件 + create_new + 0600 + sync_all：
+        // 固定 .json.tmp 在多进程/多实例并发 save 时 rename 互相覆盖，可致半写或丢失导入。
+        // create_new 保证 tmp 独占；sync_all 保证 rename 前数据落盘。
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = path.with_extension(format!("json.tmp.{}", new_id()));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| PexusError::Io(format!("创建 UnifyChat 临时存储失败: {e}")))?;
+            f.write_all(text.as_bytes())
+                .map_err(|e| PexusError::Io(format!("写入 UnifyChat 存储失败: {e}")))?;
+            f.sync_all()
+                .map_err(|e| PexusError::Io(format!("UnifyChat 存储 fsync 失败: {e}")))?;
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            PexusError::Io(format!("提交 UnifyChat 存储失败: {e}"))
+        })?;
         Ok(())
     }
 
@@ -393,13 +435,40 @@ impl UnifyChat {
         confirmed: bool,
         expected_hash: &str,
     ) -> Result<ImportPreview> {
-        let actual = Self::file_content_hash(path)?;
+        use sha2::{Digest, Sha256};
+        // [v0.5.0 High] 消除 TOCTOU：读取一次字节 → 算哈希 → 校验 →
+        // 从「同一份字节」写入进程独占临时文件并解析。旧实现校验哈希后
+        // import() 又重新读原路径，窗口期替换文件即可导入未确认内容。
+        let bytes = std::fs::read(path)
+            .map_err(|e| PexusError::Io(format!("读取 {} 失败: {e}", path.display())))?;
+        let actual = hex::encode(Sha256::digest(&bytes));
         if actual != expected_hash {
             return Err(PexusError::Policy(format!(
                 "文件在预览后已被修改（预览哈希 {expected_hash}，当前 {actual}），请重新预览确认"
             )));
         }
-        self.import(source, path, dry_run, confirmed)
+        if dry_run {
+            // dry-run 也用同一份字节生成预览，保证看到的就是将导入的。
+            let convs = parse_bytes(&bytes, source)?;
+            return Ok(self.preview_from(source, path, &convs));
+        }
+        use std::os::unix::fs::OpenOptionsExt;
+        let tmp = std::env::temp_dir().join(format!("px-import-{}", new_id()));
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| PexusError::Io(format!("创建导入快照失败: {e}")))?;
+            f.write_all(&bytes)
+                .map_err(|e| PexusError::Io(format!("写入导入快照失败: {e}")))?;
+            f.sync_all()
+                .map_err(|e| PexusError::Io(format!("导入快照 fsync 失败: {e}")))?;
+        }
+        let result = self.import(source, &tmp, dry_run, confirmed);
+        let _ = std::fs::remove_file(&tmp);
+        result
     }
 
     /// 导入：解析、规范化、去重、脱敏、索引、写 Ledger。
@@ -505,6 +574,28 @@ impl UnifyChat {
             .cloned()
             .collect()
     }
+}
+
+/// [v0.5.0 High] 从已校验的字节缓冲解析会话：写入进程独占临时文件后走统一解析，
+/// 保证被解析的内容与哈希校验的内容是同一份，消除确认→导入之间的 TOCTOU。
+fn parse_bytes(bytes: &[u8], source: ChatSource) -> Result<Vec<ImportedConversation>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = std::env::temp_dir().join(format!("px-parse-{}", new_id()));
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .map_err(|e| PexusError::Io(format!("创建解析快照失败: {e}")))?;
+        f.write_all(bytes)
+            .map_err(|e| PexusError::Io(format!("写入解析快照失败: {e}")))?;
+    }
+    // 真实解析器按路径读取（支持目录/多文件）；快照是单文件，与 display_path 语义一致。
+    // 去重键基于 source/source_id/hash，与文件路径无关，临时文件名不会进入账本。
+    let result = parse_path_compat(&tmp, source);
+    let _ = std::fs::remove_file(&tmp);
+    result
 }
 
 /// 解析文件（JSONL 或 JSON 数组），流式逐行处理。
@@ -623,6 +714,23 @@ mod tests {
             2,
             "两个邮箱都要脱敏: {text}"
         );
+    }
+
+    /// [v0.5.0 Medium] 大量敏感项（>10000，旧上限）必须全部脱敏，不得有明文泄露；
+    /// 单遍扫描保证线性复杂度，不再逐次重建字符 Vec。
+    #[test]
+    fn redaction_no_upper_bound_leak() {
+        let mut input = String::new();
+        for i in 0..10_050 {
+            input.push_str(&format!("u{i}@ex.com 13800138000 "));
+        }
+        let (text, fields) = redact_text(&input);
+        assert_eq!(text.matches("[EMAIL]").count(), 10_050);
+        assert_eq!(text.matches("[PHONE]").count(), 10_050);
+        assert!(!text.contains("13800138000"), "手机号明文泄露");
+        assert!(!text.contains("@ex.com"), "邮箱明文泄露");
+        assert!(fields.contains(&"email".to_string()));
+        assert!(fields.contains(&"phone".to_string()));
     }
 
     /// 回归 [agnes-2.5-flash #3]：第二位非 3-9 的 11 位数字不应误判为手机号。

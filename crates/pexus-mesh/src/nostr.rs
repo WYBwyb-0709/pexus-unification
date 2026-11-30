@@ -194,10 +194,10 @@ impl NostrRelay {
             }
             // 事件正文是 MeshMessage 的 JSON 密文包装；尝试还原。
             if let Ok(msg) = serde_json::from_str::<MeshMessage>(&event.content) {
-                if msg.verify().is_ok()
-                    && msg.is_for(&identity.public_hex())
-                    && msg.channel == Channel::Nostr
-                {
+                // [v0.5.0 Medium] 不再以 msg.channel 作为接收条件：channel 是发送方
+                // 声明的、不参与签名的元数据，截获者可篡改。消息确实来自 Nostr 传输
+                // 已由本订阅循环保证；真实性与目标由签名 + is_for 校验，去重按 id。
+                if msg.verify().is_ok() && msg.is_for(&identity.public_hex()) {
                     handle(msg);
                 }
             }

@@ -41,7 +41,7 @@ pub struct MeshMessage {
     pub body: String,
     /// 正文是否加密。
     pub encrypted: bool,
-    /// 实际承载通道（签名不覆盖，仅记录）。
+    /// 实际承载通道（签名不覆盖，仅记录；接收侧不得据此做安全决策）。
     pub channel: Channel,
     /// 发送方对 canonical 的 ECDSA 签名 hex。
     pub sig: String,
@@ -157,6 +157,19 @@ mod tests {
         tampered.body = "hacked".into();
         assert!(tampered.verify().is_err());
         assert!(!msg.is_for(&Identity::generate().public_hex()));
+    }
+
+    /// [v0.5.0 Medium] channel 是传输元数据，不参与签名：P2P→Nostr 降级复用同一
+    /// 消息 ID 与签名。安全由签名+去重保证，接收侧不得把 channel 当作鉴权依据。
+    #[test]
+    fn channel_is_transport_metadata_only() {
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let msg = MeshMessage::new(&a, b.public_hex(), "hello".into(), false, Channel::P2p);
+        let mut degraded = msg.clone();
+        degraded.channel = Channel::Nostr;
+        assert_eq!(degraded.id, msg.id, "降级通道必须复用同一 ID");
+        assert!(degraded.verify().is_ok(), "channel 不参与签名，验签仍通过");
     }
 
     #[test]

@@ -15,6 +15,15 @@ use crate::message::{decrypt_body, encrypt_body, shared_secret, Channel, MeshMes
 use crate::nostr::{NostrEvent, NostrRelay};
 use crate::p2p::P2pNode;
 
+/// [v0.5.0] 接收消息允许的最大时间戳偏差（5 分钟），超出视为重放并拒绝。
+const MAX_MSG_SKEW_MS: i64 = 5 * 60 * 1000;
+
+/// [v0.5.0] 消息时间戳是否在允许窗口内（防重放）。
+fn is_fresh(ts: i64, now_ms: i64) -> bool {
+    let skew = now_ms.saturating_sub(ts).max(ts.saturating_sub(now_ms));
+    skew <= MAX_MSG_SKEW_MS
+}
+
 /// 发送结果。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeliveryReport {
@@ -387,6 +396,13 @@ impl MeshNode {
         if !msg.is_for(&self.identity.public_hex()) {
             return Err(PexusError::Policy("消息目标不是本节点".into()));
         }
+        // [v0.5.0 Medium] 新鲜度校验：拒绝时间戳偏离当前时间过大的消息，
+        // 防止恶意/失效 relay 重放旧消息在新设备/清空存储后被当作新消息入库。
+        if !is_fresh(msg.ts, chrono::Utc::now().timestamp_millis()) {
+            return Err(PexusError::Policy(
+                "消息时间戳超出允许窗口（疑似重放）".into(),
+            ));
+        }
         // 去重检查与插入必须在同一写锁内，否则 P2P/Nostr 并发收到同一消息会重复入库。
         let mut inbox = self.inbox.write();
         if inbox.iter().any(|m| m.id == msg.id) {
@@ -497,21 +513,28 @@ impl MeshNode {
             }
 
             if delivered {
-                // 确认送达后才出队并落盘。
-                {
+                // [v0.5.0 Medium] 只有「确实由本 flush 出队」的那次才入库/计数。
+                // 并发 flush 时多个任务会拿到同一队首并发送成功，若都 record_outgoing
+                // 会造成同 id 消息重复入库、会话计数与 sent 虚报。
+                let dequeued = {
                     let mut q = self.pending.write();
                     if q.front().map(|m| m.id.as_str()) == Some(msg.id.as_str()) {
                         q.pop_front();
+                        true
+                    } else {
+                        false // 已被另一个 flush 出队，跳过入库
                     }
-                }
+                };
                 self.persist();
-                // 解密自己的密文存入会话，UI 才能看到这条离线补发的消息。
-                if let Ok(shared) = shared_secret(&self.identity, &msg.to) {
-                    if let Ok(plaintext) = decrypt_body(&shared, &msg.body) {
-                        self.record_outgoing(&msg, &plaintext);
+                if dequeued {
+                    // 解密自己的密文存入会话，UI 才能看到这条离线补发的消息。
+                    if let Ok(shared) = shared_secret(&self.identity, &msg.to) {
+                        if let Ok(plaintext) = decrypt_body(&shared, &msg.body) {
+                            self.record_outgoing(&msg, &plaintext);
+                        }
                     }
+                    sent += 1;
                 }
-                sent += 1;
             } else {
                 // 仍不可达：保留在队列中并落盘。
                 self.persist();
@@ -534,6 +557,16 @@ fn truncate(s: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [v0.5.0 Medium] 新鲜度窗口：当前/近期消息通过，过期或未来消息拒绝。
+    #[test]
+    fn message_freshness_window() {
+        let now = chrono::Utc::now().timestamp_millis();
+        assert!(is_fresh(now, now));
+        assert!(is_fresh(now - 60_000, now));
+        assert!(!is_fresh(now - MAX_MSG_SKEW_MS - 1, now));
+        assert!(!is_fresh(now + MAX_MSG_SKEW_MS + 1, now));
+    }
 
     #[tokio::test]
     async fn compose_and_receive_roundtrip() {

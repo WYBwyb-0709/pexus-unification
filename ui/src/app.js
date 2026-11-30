@@ -45,7 +45,10 @@
       });
       if (!res.ok) throw new Error('HTTP ' + res.status);
       const json = await res.json();
-      if (id !== requestSeq && method !== 'tools/call') return null;
+      // [v0.5.0 Low] 每个 fetch Promise 的响应天然与本请求的 id 对应，无需用
+      // 全局 requestSeq 丢弃「非最新」请求——那会让并发刷新时先发的状态请求被
+      // 误判作废，导致工具/会话面板停在旧数据。仅保留 id 一致性自检。
+      if (json.id !== id) return null;
       state.online = true;
       return json.result || {};
     } catch (_) {

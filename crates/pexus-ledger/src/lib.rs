@@ -97,6 +97,91 @@ impl EventCipher {
     }
 }
 
+/// [v0.5.0 High] 纯 std 跨实例文件锁（无外部依赖）。
+/// 用 create_new 原子创建 `<root>/raw.jsonl.lock`；竞争失败自旋等待，
+/// 超过 5 秒视为陈旧锁（进程崩溃遗留）强制接管。Drop 时释放。
+struct FileLock {
+    path: PathBuf,
+}
+
+impl FileLock {
+    fn acquire(root: &std::path::Path) -> Result<Self> {
+        let path = root.join("raw.jsonl.lock");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = writeln!(
+                        f,
+                        "{} {}",
+                        std::process::id(),
+                        chrono::Utc::now().timestamp_millis()
+                    );
+                    let _ = f.sync_all();
+                    return Ok(Self { path });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // 检查是否陈旧锁。
+                    let stale = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|s| s.split_whitespace().nth(1)?.parse::<i64>().ok())
+                        .map_or(true, |ts| {
+                            chrono::Utc::now().timestamp_millis() - ts > 5_000
+                        });
+                    if stale {
+                        let _ = std::fs::remove_file(&path);
+                        continue;
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(PexusError::Io("获取账本文件锁超时".into()));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(e) => return Err(PexusError::Io(format!("创建账本锁失败: {e}"))),
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// [v0.5.0 High] 校验单个事件与链尾的连接完整性。
+///
+/// - genesis（链尾为空）：事件 prev_hash 必须为空；
+/// - 后续事件：事件内 prev_hash 必须等于真实链尾，防止 prev_hash 字段被单独篡改；
+/// - 事件 hash 必须非空且等于按真实链尾重算的值，防止空 hash 绕过校验。
+fn verify_event_link(event: &RawEvent, last_hash: &str) -> Result<()> {
+    if event.hash.is_empty() {
+        return Err(PexusError::Contract(format!(
+            "账本事件 {} 缺少 hash",
+            event.event_id
+        )));
+    }
+    if event.prev_hash != last_hash {
+        return Err(PexusError::Contract(format!(
+            "账本事件 {} 的 prev_hash 与链尾不一致（断裂或篡改）",
+            event.event_id
+        )));
+    }
+    let expected = event_hash(last_hash, event);
+    if event.hash != expected {
+        return Err(PexusError::Contract(format!(
+            "账本哈希链断裂于事件 {}",
+            event.event_id
+        )));
+    }
+    Ok(())
+}
+
 /// 账本状态。
 struct LedgerState {
     events: Vec<RawEvent>,
@@ -143,14 +228,10 @@ impl Ledger {
                 let plain = cipher.decrypt(&blob)?;
                 let event: RawEvent = serde_json::from_slice(&plain)
                     .map_err(|e| PexusError::Serialization(e.to_string()))?;
-                // 校验哈希链，防止静默篡改。
-                let expected = event_hash(&state.last_hash, &event);
-                if !event.hash.is_empty() && event.hash != expected {
-                    return Err(PexusError::Contract(format!(
-                        "账本哈希链断裂于事件 {}",
-                        event.event_id
-                    )));
-                }
+                // [v0.5.0 High] 严格校验哈希链：hash 必须非空、必须等于按前序哈希
+                // 重算的值，且事件内 prev_hash 必须等于真实前序哈希（genesis 除外）。
+                // 旧实现用 `!event.hash.is_empty()` 短路，空 hash 可绕过校验并污染链尾。
+                verify_event_link(&event, &state.last_hash)?;
                 state.last_hash = event.hash.clone();
                 Self::index_event(&mut state, &event);
                 state.events.push(event);
@@ -196,11 +277,47 @@ impl Ledger {
         }
     }
 
+    /// [v0.5.0 High] 解密读取 raw.jsonl 最后一条事件的 hash 作为真实链尾。
+    /// 调用方须已持有文件独占锁；跨实例 append 以磁盘为权威，避免撕裂链。
+    fn decrypt_last_hash(cipher: &EventCipher, path: &std::path::Path) -> Result<String> {
+        if !path.exists() {
+            return Ok(String::new());
+        }
+        let file =
+            std::fs::File::open(path).map_err(|e| PexusError::Io(format!("打开账本失败: {e}")))?;
+        let mut last = String::new();
+        for line in BufReader::new(file).lines() {
+            let line = line.map_err(|e| PexusError::Io(e.to_string()))?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let blob = hex::decode(line.trim())
+                .map_err(|e| PexusError::Internal(format!("账本行损坏: {e}")))?;
+            let plain = cipher.decrypt(&blob)?;
+            let ev: RawEvent = serde_json::from_slice(&plain)
+                .map_err(|e| PexusError::Serialization(e.to_string()))?;
+            last = ev.hash;
+        }
+        Ok(last)
+    }
+
     /// 追加事件：写加密原始层 + fsync，更新索引。
     pub fn append_event(self: &Arc<Self>, mut event: RawEvent) -> Result<()> {
         assert_no_secrets(&event.payload)?;
         let mut state = self.state.write();
-        event.prev_hash = state.last_hash.clone();
+        // [v0.5.0 High] 跨实例文件锁 + 重读真实链尾：
+        // 进程内 state 锁只保护本实例；多进程/多 Arc 实例须以磁盘文件为权威，
+        // 锁内重读尾部再计算 prev_hash，杜绝撕裂链。
+        let _lock = FileLock::acquire(&self.root)?;
+        let path = self.root.join("raw.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| PexusError::Io(format!("打开账本失败: {e}")))?;
+        let disk_tail = Self::decrypt_last_hash(&self.cipher, &path)?;
+        // 以磁盘真实尾部为准（而非可能过期的内存 state.last_hash）。
+        event.prev_hash = disk_tail;
         event.hash = event_hash(&event.prev_hash, &event);
         if event.ts_ms == 0 {
             event.ts_ms = chrono::Utc::now().timestamp_millis();
@@ -208,21 +325,18 @@ impl Ledger {
         let plain =
             serde_json::to_vec(&event).map_err(|e| PexusError::Serialization(e.to_string()))?;
         let blob = self.cipher.encrypt(&plain)?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.root.join("raw.jsonl"))
-            .map_err(|e| PexusError::Io(format!("打开账本失败: {e}")))?;
         file.write_all(hex::encode(blob).as_bytes())
             .map_err(|e| PexusError::Io(e.to_string()))?;
         file.write_all(b"\n")
             .map_err(|e| PexusError::Io(e.to_string()))?;
         file.sync_data()
             .map_err(|e| PexusError::Io(format!("账本 fsync 失败: {e}")))?;
+        drop(file); // 释放文件句柄；_lock 在作用域结束时释放跨实例锁
         state.last_hash = event.hash.clone();
         Self::index_event(&mut state, &event);
         state.events.push(event);
         drop(state);
+        drop(_lock);
         self.enforce_retention()?;
         Ok(())
     }
@@ -395,25 +509,30 @@ impl Ledger {
     fn append_inner(&self, mut event: RawEvent) -> Result<()> {
         assert_no_secrets(&event.payload)?;
         let mut state = self.state.write();
-        event.prev_hash = state.last_hash.clone();
+        // [v0.5.0 High] 与 append_event 一致：跨实例独占锁 + 重读磁盘真实链尾。
+        let _lock = FileLock::acquire(&self.root)?;
+        let path = self.root.join("raw.jsonl");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|e| PexusError::Io(e.to_string()))?;
+        event.prev_hash = Self::decrypt_last_hash(&self.cipher, &path)?;
         event.hash = event_hash(&event.prev_hash, &event);
         let plain =
             serde_json::to_vec(&event).map_err(|e| PexusError::Serialization(e.to_string()))?;
         let blob = self.cipher.encrypt(&plain)?;
-        let mut file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.root.join("raw.jsonl"))
-            .map_err(|e| PexusError::Io(e.to_string()))?;
         file.write_all(hex::encode(blob).as_bytes())
             .map_err(|e| PexusError::Io(e.to_string()))?;
         file.write_all(b"\n")
             .map_err(|e| PexusError::Io(e.to_string()))?;
         file.sync_data()
             .map_err(|e| PexusError::Io(e.to_string()))?;
+        drop(file);
         state.last_hash = event.hash.clone();
         Self::index_event(&mut state, &event);
         state.events.push(event);
+        drop(_lock);
         Ok(())
     }
 }
@@ -464,6 +583,94 @@ mod tests {
         let mut e = RawEvent::new(EventType::ToolCall, "s", "c", serde_json::json!({}));
         e.hash = "deadbeef".into();
         assert!(ledger.append_event(e).is_ok()); // 追加时重新计算 hash，不受外部传入影响
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// [v0.5.0 High] 空 hash 不得绕过链路校验；prev_hash 篡改必须被检出。
+    #[test]
+    fn verify_event_link_strict() {
+        let mut genesis = RawEvent::new(EventType::ToolCall, "s", "c", serde_json::json!({"n":1}));
+        genesis.hash = event_hash("", &genesis); // 模拟 append 时写入的正确 hash
+                                                 // genesis: prev_hash 必须为空。
+        assert!(verify_event_link(&genesis, "").is_ok());
+        assert!(verify_event_link(&genesis, "other").is_err());
+        // 空 hash 绕过：旧实现会跳过校验，新实现必须拒绝。
+        let mut empty_hash = genesis.clone();
+        empty_hash.hash.clear();
+        assert!(
+            verify_event_link(&empty_hash, "").is_err(),
+            "空 hash 必须拒绝"
+        );
+        // 内容篡改：hash 与重算值不符。
+        let mut tampered = genesis.clone();
+        tampered.hash = "deadbeef".into();
+        assert!(verify_event_link(&tampered, "").is_err());
+        // 合法链接：子事件 prev_hash = 父 hash，hash 按父 hash 重算。
+        let mut child = RawEvent::new(EventType::ToolCall, "s", "c", serde_json::json!({"n":2}));
+        child.prev_hash = genesis.hash.clone();
+        child.hash = event_hash(&genesis.hash, &child);
+        assert!(verify_event_link(&child, &genesis.hash).is_ok());
+        // prev_hash 字段被篡改（指向错误前序）必须检出。
+        let mut bad_link = child.clone();
+        bad_link.prev_hash = "wrong".into();
+        assert!(verify_event_link(&bad_link, &genesis.hash).is_err());
+    }
+
+    /// [v0.5.0 High] 多实例交错 append 不得撕裂哈希链：
+    /// 两个 Ledger 指向同一 root，交替写入后重开必须能完整校验。
+    #[test]
+    fn concurrent_instances_keep_chain_intact() {
+        let root = tmp();
+        let a = Ledger::open(&root).unwrap();
+        let b = Ledger::open(&root).unwrap();
+        for i in 0..6 {
+            let ev = RawEvent::new(EventType::ToolCall, "s", "c", serde_json::json!({"n": i}));
+            if i % 2 == 0 {
+                a.append_event(ev).unwrap();
+            } else {
+                b.append_event(ev).unwrap();
+            }
+        }
+        // 重开时逐行严格校验链连续；若撕裂会在此报错。
+        let reopened = Ledger::open(&root).unwrap();
+        assert_eq!(reopened.stats()["events"].as_u64().unwrap(), 6);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// [v0.5.0 High] 加密账本中.hash 被篡改的行，重开时必须拒绝载入。
+    #[test]
+    fn open_rejects_tampered_line() {
+        let root = tmp();
+        {
+            let ledger = Ledger::open(&root).unwrap();
+            ledger
+                .append_event(RawEvent::new(
+                    EventType::ToolCall,
+                    "s",
+                    "c",
+                    serde_json::json!({"v":1}),
+                ))
+                .unwrap();
+        }
+        // 解密 → 篡改 hash → 重新加密写回（模拟绕过 append 直接改存储）。
+        let cipher = EventCipher::open(&root).unwrap();
+        let raw_path = root.join("raw.jsonl");
+        let lines: Vec<String> = std::fs::read_to_string(&raw_path)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let blob = hex::decode(&lines[0]).unwrap();
+        let plain = cipher.decrypt(&blob).unwrap();
+        let mut ev: RawEvent = serde_json::from_slice(&plain).unwrap();
+        ev.hash = "deadbeef".into();
+        let tampered_plain = serde_json::to_vec(&ev).unwrap();
+        let tampered_blob = cipher.encrypt(&tampered_plain).unwrap();
+        std::fs::write(&raw_path, format!("{}\n", hex::encode(tampered_blob))).unwrap();
+        assert!(
+            Ledger::open(&root).is_err(),
+            "hash 被篡改的账本必须拒绝载入"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
