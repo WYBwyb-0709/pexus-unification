@@ -3,12 +3,14 @@
 //! 协议适配 / 会话管理 / 认证 / 因果字段传递（§3 / §11）。
 //! MCP 标准模式返回全量工具；PTC 返回核心 + 元工具；请求携带或生成 correlation_id。
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pexus_types::agent::SubagentSpec;
 use pexus_types::events::CausationContext;
@@ -112,15 +114,28 @@ pub trait RpcHandler: Send + Sync {
 /// 内重复达到该次数即判定为失控循环。默认 8，宽松以兼容正常重试（OWASP ASI08）。
 pub const DEFAULT_LOOP_THRESHOLD: usize = 8;
 
+/// [v0.9.0] 循环检测单条记录：计数 + 最近一次命中的时间戳。
+/// TTL 淘汰依赖 last_seen，避免长期运行下只增不减的无界增长。
+#[derive(Clone, Copy)]
+struct LoopEntry {
+    count: usize,
+    last_seen: Instant,
+}
+
+/// [v0.9.0] 循环计数有界化参数。
+/// 容量上限 + TTL 双保险：即便调用方从不清理，内存也有确定上界。
+const LOOP_MAX_ENTRIES: usize = 4096;
+const LOOP_TTL: Duration = Duration::from_secs(15 * 60);
+
 /// Bridge。
 #[derive(Clone)]
 pub struct Bridge<H: RpcHandler + 'static> {
     handler: Arc<H>,
     halt: Arc<AtomicBool>,
     token: Option<String>,
-    /// [v0.8.0] 循环检测：key = (session, correlation, 工具签名) → 计数。
-    /// 按 correlation 分组，避免跨任务误伤；成功后可由调用方清除。
-    loop_counts: Arc<Mutex<HashMap<String, usize>>>,
+    /// [v0.8.0] 循环检测：key = (session, correlation, 工具签名摘要 u64) → (计数, 最近命中)。
+    /// [v0.9.0] 摘要替代完整 args 字符串，避免大参数内存放大；有容量上限 + TTL 淘汰。
+    loop_counts: Arc<Mutex<HashMap<String, LoopEntry>>>,
     loop_threshold: usize,
 }
 
@@ -141,11 +156,52 @@ impl<H: RpcHandler + 'static> Bridge<H> {
         self
     }
 
-    /// 清除某 correlation 的循环计数（任务完成/重试成功后调用）。
-    pub fn clear_loop_counts(&self, correlation: &str) {
+    /// [v0.9.0] 精确清除某 correlation 的循环计数（任务完成/重试成功后调用）。
+    /// 用「完整字段等值匹配」而非子串 contains：correlation="run-1" 不会误删
+    /// "run-10" 的计数。key 内部格式为 `session\x1fcorrelation\x1fsig`，第三段为
+    /// 16 位十六进制摘要，故按前缀 `session\x1fcorrelation\x1f` 精确删除即可。
+    pub fn clear_loop_counts(&self, session: &str, correlation: &str) {
+        let prefix = format!("{}\x1f{}\x1f", session, correlation);
         if let Ok(mut m) = self.loop_counts.lock() {
-            m.retain(|k, _| !k.contains(correlation));
+            m.retain(|k, _| !k.starts_with(&prefix));
         }
+    }
+
+    /// [v0.9.0] 淘汰过期条目。在任何写入路径上低成本调用：
+    /// 仅当哈希表超过高水位时才线性扫描，摊还后近乎零开销。
+    /// 返回淘汰的条目数（供测试与观测）。
+    fn evict_expired_counts(&self, now: Instant) -> usize {
+        let mut m = match self.loop_counts.lock() {
+            Ok(m) => m,
+            Err(_) => return 0,
+        };
+        if m.len() < LOOP_MAX_ENTRIES {
+            return 0;
+        }
+        let before = m.len();
+        m.retain(|_, e| now.duration_since(e.last_seen) <= LOOP_TTL);
+        // 极端情况：容量打满且全部新鲜（如高频不同签名刷屏）→ 按容量硬截断，
+        // 保留最近命中的 LOOP_MAX_ENTRIES 条，避免无界增长。
+        if m.len() > LOOP_MAX_ENTRIES {
+            let mut entries: Vec<(String, Instant)> =
+                m.iter().map(|(k, e)| (k.clone(), e.last_seen)).collect();
+            entries.sort_unstable_by_key(|(_, t)| *t);
+            let drop = entries.len() - LOOP_MAX_ENTRIES;
+            for (k, _) in entries.into_iter().take(drop) {
+                m.remove(&k);
+            }
+        }
+        before.saturating_sub(m.len())
+    }
+
+    /// [v0.9.0] 生成稳定的调用签名摘要（u64 → 16 位十六进制）。
+    /// 用摘要而非完整 args 字符串作为 key：即使 args 接近 1MB 也不会内存放大，
+    /// 且 JSON 键序无关（serde_json 默认 BTreeMap 有序），语义等价调用可归并。
+    fn call_signature(name: &str, args: &serde_json::Value) -> String {
+        let mut hasher = DefaultHasher::new();
+        name.hash(&mut hasher);
+        args.to_string().hash(&mut hasher);
+        format!("{:016x}", hasher.finish())
     }
 
     /// 记录一次工具调用签名，返回是否超过阈值。签名不含可变 trace 字段，
@@ -160,15 +216,23 @@ impl<H: RpcHandler + 'static> Bridge<H> {
         if self.loop_threshold == 0 {
             return false;
         }
-        let sig = format!("{}|{}|{}|{}", session, correlation, name, args);
+        let now = Instant::now();
+        // 写入前摊还淘汰：正常负载不触发，仅高水位时线性扫描。
+        self.evict_expired_counts(now);
+        let sig = Self::call_signature(name, args);
+        let key = format!("{}\x1f{}\x1f{}", session, correlation, sig);
         let count = {
             let mut m = match self.loop_counts.lock() {
                 Ok(m) => m,
                 Err(_) => return false, // 锁中毒时 fail-open，避免死锁拖垮服务
             };
-            let c = m.entry(sig).or_insert(0);
-            *c += 1;
-            *c
+            let e = m.entry(key).or_insert(LoopEntry {
+                count: 0,
+                last_seen: now,
+            });
+            e.count += 1;
+            e.last_seen = now;
+            e.count
         };
         count > self.loop_threshold
     }
@@ -684,9 +748,9 @@ impl<H: RpcHandler + 'static> Bridge<H> {
     fn authenticated(&self, headers: &BTreeMapLower) -> bool {
         match &self.token {
             None => true,
-            Some(expected) => headers
-                .get("x-pexus-token")
-                .map_or(false, |v| v == expected),
+            Some(expected) => headers.get("x-pexus-token").map_or(false, |v| {
+                constant_time_eq(v.as_bytes(), expected.as_bytes())
+            }),
         }
     }
 
@@ -878,6 +942,20 @@ fn base64_opaque(value: &serde_json::Value) -> String {
     use base64::Engine;
     let bytes = serde_json::to_vec(value).unwrap_or_default();
     base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// [v0.9.0] 常量时间字符串比较，消除 token 认证的时序侧信道。
+/// 长度不等时仍逐字节比较 max 长度以避免泄露长度信息；累或累积差异，
+/// 不提前短路。token 为短 ASCII，开销可忽略。
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let n = a.len().max(b.len());
+    for i in 0..n {
+        let x = *a.get(i).unwrap_or(&0);
+        let y = *b.get(i).unwrap_or(&0);
+        diff |= (x ^ y) as usize;
+    }
+    diff == 0
 }
 
 /// [v0.7.0 SEP-414 加固] 构造回显到响应顶层的 trace 元数据。
@@ -1877,5 +1955,111 @@ mod tests {
             }));
             assert_ne!(r["result"]["isError"], true);
         }
+    }
+
+    /// [v0.9.0 回归] clear_loop_counts 用精确前缀匹配：correlation="run-1"
+    /// 不得误删 "run-10" 的计数（旧版 contains 子串匹配会误删）。
+    #[test]
+    fn clear_loop_counts_is_exact_not_substring() {
+        let b = Bridge::new(Arc::new(MockHandler), None).with_loop_threshold(2);
+        let call = |corr: &str| {
+            b.handle(&serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"echo","arguments":{"text":"x"},
+                          "session":"s","correlation_id":corr}
+            }))
+        };
+        // run-10 先打到阈值边界（2 次仍放行，第 3 次会阻断）。
+        assert_ne!(call("run-10")["result"]["isError"], true);
+        assert_ne!(call("run-10")["result"]["isError"], true);
+        // run-1 打到阈值并阻断，确认计数存在。
+        assert_ne!(call("run-1")["result"]["isError"], true);
+        assert_ne!(call("run-1")["result"]["isError"], true);
+        assert_eq!(call("run-1")["result"]["isError"], true);
+        // 精确清理 run-1。
+        b.clear_loop_counts("s", "run-1");
+        // run-1 计数已清零 → 放行。
+        assert_ne!(call("run-1")["result"]["isError"], true);
+        // 关键：run-10 的计数必须原样保留 → 第 3 次仍被阻断。
+        assert_eq!(call("run-10")["result"]["isError"], true);
+    }
+
+    /// [v0.9.0 回归] 调用签名用 u64 摘要而非完整 args 字符串：
+    /// 大参数不造成 key 内存放大；语义等价（键序不同）的调用归并到同一签名。
+    #[test]
+    fn call_signature_is_bounded_and_order_insensitive() {
+        let small = serde_json::json!({"b": 2, "a": 1});
+        let reordered = serde_json::json!({"a": 1, "b": 2});
+        let big = serde_json::json!({"text": "x".repeat(64 * 1024), "a": 1, "b": 2});
+        // 摘要定长 16 位十六进制。
+        let s1 = Bridge::<MockHandler>::call_signature("echo", &small);
+        assert_eq!(s1.len(), 16);
+        // 键序无关：等价对象归并。
+        assert_eq!(
+            s1,
+            Bridge::<MockHandler>::call_signature("echo", &reordered)
+        );
+        // 大参数摘要仍定长，但值不同（内容参与哈希）。
+        let sb = Bridge::<MockHandler>::call_signature("echo", &big);
+        assert_eq!(sb.len(), 16);
+        assert_ne!(s1, sb);
+    }
+
+    /// [v0.9.0 回归] 有界性：高水位时淘汰过期条目；容量打满且全新鲜时硬截断。
+    #[test]
+    fn loop_counts_are_bounded_and_ttl_evicted() {
+        let b = Bridge::new(Arc::new(MockHandler), None);
+        let now = Instant::now();
+        // 场景 A：凑够高水位 + 部分过期 → TTL 淘汰生效。
+        {
+            let mut m = b.loop_counts.lock().unwrap();
+            for i in 0..LOOP_MAX_ENTRIES {
+                let key = format!("s\x1fc\x1f{}", i);
+                let seen = if i < 10 {
+                    now - LOOP_TTL - Duration::from_secs(1)
+                } else {
+                    now
+                };
+                m.insert(
+                    key,
+                    LoopEntry {
+                        count: 1,
+                        last_seen: seen,
+                    },
+                );
+            }
+        }
+        let evicted = b.evict_expired_counts(now);
+        assert_eq!(evicted, 10, "应淘汰 10 条过期条目");
+        assert_eq!(b.loop_counts.lock().unwrap().len(), LOOP_MAX_ENTRIES - 10);
+
+        // 场景 B：容量打满且全部新鲜 → 硬截断到上限。
+        {
+            // 用独立 bridge 避免场景 A 残留。
+            let b2 = Bridge::new(Arc::new(MockHandler), None);
+            let mut m = b2.loop_counts.lock().unwrap();
+            for i in 0..(LOOP_MAX_ENTRIES + 32) {
+                m.insert(
+                    format!("s\x1fc\x1f{}", i),
+                    LoopEntry {
+                        count: 1,
+                        last_seen: now,
+                    },
+                );
+            }
+            drop(m);
+            let _ = b2.evict_expired_counts(now);
+            assert_eq!(b2.loop_counts.lock().unwrap().len(), LOOP_MAX_ENTRIES);
+        }
+    }
+
+    /// [v0.9.0] 常量时间比较：正确性与长度不等时不泄露（逐字节累积差异）。
+    #[test]
+    fn constant_time_eq_is_correct() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"secret2"));
+        assert!(!constant_time_eq(b"", b"x"));
+        assert!(constant_time_eq(b"", b""));
     }
 }

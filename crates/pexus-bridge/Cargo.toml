@@ -7,7 +7,11 @@ license.workspace = true
 [dependencies]
 pexus-types = { workspace = true }
 # [v0.8.0] 移除未使用的 pexus-core 依赖（ASI04 供应链最小面；原 warning: unused dependency）。
-parking_lot = { workspace = true }
 serde_json = { workspace = true }
 sha1 = "0.10"
 base64 = "0.21"
+
+[dev-dependencies]
+# [v0.9.0] parking_lot 仅用于测试内窥视角；从常规依赖移入 dev-dependencies，
+# 消除 `unused dependency` 警告并缩小生产依赖面。
+parking_lot = { workspace = true }

@@ -514,3 +514,42 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 - **per-run token/cost 预算**：预算字段存在于 `SubagentSpec.budget`，但运行时未强制执行 token/cost 累计（本地 stdio/loopback 模型成本由宿主侧控制）；本轮不引入内部计价。
 
 **验收**：`scripts/verify.sh` 全绿；bridge 23/23（新增 cacheScope/循环检测 2 项）；HTTP 承载新增 1 项（共 16 项）；依赖警告消除。
+
+---
+
+## §18.26 v0.9.0 — 循环计数器有界化 + token 常量时间比较
+
+> 轮次：网络调研 + 审查 + 加固（2026-11-30）。调研源：MCP 2026-07-28 Elicitation 双模式（Form/URL）安全红线与 Roots/Sampling 弃用（SEP-2577）、提示注入参数投毒研究（FactAuthBench / CapLite / multi-CaMeL，2026-10/11）、长生命周期运行时状态边界与回收（marmot-protocol runtime-state-bounds）、Rust 后端无界 HashMap OOM 防护实践、Cooklang 轮询客户端内存泄漏修复（含两等待者竞态 code review）。
+
+### 调研结论（规范/实践 → 落地）
+
+| 规范/实践 | 要求 | 落地 |
+| --- | --- | --- |
+| 长生命周期状态必须有界（marmot-protocol / Rust 后端实践） | "Every long-lived collection must have a defined lifecycle: creation, accounting, eviction/expiry, reclamation, with an enforced bound. Unbounded growth is a contract violation, not a latent leak." | **修复真实缺陷**：v0.8 的 `loop_counts` 只增不减，`clear_loop_counts` 无任何调用者——长运行服务必然 OOM。引入容量上限（4096）+ TTL（15min）双保险，写入路径摊还淘汰，容量打满且全新鲜时硬截断。 |
+| 句柄/状态精确匹配（非子串） | 状态句柄须不可猜测、绑定上下文、精确比对；子串匹配会造成跨上下文串扰 | **修复真实缺陷**：旧 `clear_loop_counts` 用 `k.contains(correlation)`，"run-1" 会误删 "run-10"；改为 `session\x1fcorrelation\x1f` 完整前缀等值匹配。 |
+| 大输入不得直接驻留为缓存 key（无界缓存防护） | 缓存 key 应对大 payload 取摘要；"如果只增不减，即使单个条目很小，长时间运行也会耗尽内存" | **修复真实缺陷**：旧签名把完整 `args`（可达 1MB body）拼进 key；改为 `DefaultHasher` 生成 16 位十六进制摘要（定长、键序无关），内存放大消除。 |
+| token 认证抗时序侧信道（MCP 安全清单） | 凭据比对应常量时间，避免逐字节 early-exit 泄露 | `authenticated()` 改用 `constant_time_eq`：长度不等仍逐字节累积差异，不短路。 |
+| Elicitation 安全红线（Form 禁收凭据 / 敏感交互走 URL） | 服务器 MUST NOT 用 Form 模式请求密码/API key/token；敏感交互 MUST 走 URL 模式 | **已符合，无需改**：本实现 MRTR 的 `elicitation/create` 仅收集布尔确认（`confirm: true`），不收集任何凭据；`requestState` 为 opaque 回显、不作认证依据。 |
+| Roots/Sampling 弃用（SEP-2577，2026-07-28） | Roots/Sampling 已弃用，改走 InputRequiredResult + 工具 schema 显式参数 | **已符合，无需改**：本实现从未声明 roots/sampling 能力；路径/目录通过工具 schema 参数传入并独立校验。 |
+| 参数投毒防御（FactAuthBench ASR 93%，CaMeL/CapLite） | "动作完整 ≠ 参数完整"，动作正确但参数被换能绕过动作级防御 | 记录边界：本网关在 guard 层做值级密钥扫描 + 副作用分级 + MRTR 确认，但**不追踪参数来源**（属 LLM/宿主层职责）；不引入 CaMeL 双 LLM 解释器（2.8× token 开销、本地 loopback 场景不适用）。 |
+
+### 变更清单
+
+- `crates/pexus-bridge/src/lib.rs`：
+  - `loop_counts` 值类型 `usize` → `LoopEntry { count, last_seen: Instant }`；新增 `LOOP_MAX_ENTRIES=4096`/`LOOP_TTL=15min` 常量。
+  - 新增 `evict_expired_counts()`（高水位摊还淘汰 + 硬截断）、`call_signature()`（u64 摘要定长）。
+  - `clear_loop_counts(session, correlation)` 改完整前缀精确匹配（新增 session 参数）。
+  - `note_tool_call()` 写入前摊还淘汰，key 用 `\x1f` 分隔 + 摘要。
+  - `authenticated()` 改用 `constant_time_eq`；新增该函数。
+  - 4 个新单测（精确清理/摘要定长键序无关/有界 TTL 淘汰/常量时间比较）。
+- `crates/pexus-bridge/Cargo.toml`：`parking_lot` 移入 dev-dependencies（仅测试用），消除警告、缩小生产依赖面。
+- `docs/implementation-status.md`：追加本轮记录。
+
+### 边界与未采纳项
+
+- **淘汰时机**：`evict_expired_counts` 在写入路径调用，长度 < 高水位（4096）时立即返回，正常负载近乎零开销；仅在高频不同签名刷屏触发 O(n) 扫描。未引入后台清理线程（避免额外并发复杂度）。
+- **CaMeL / multi-CaMeL 参数来源追踪**：属系统级架构（特权 LLM + 隔离 LLM + 能力策略解释器），token 开销 2.8×、正常效用下降明显；本地 loopback 单用户网关场景不适用，记录待评估。
+- **Elicitation URL 模式**：v0.6 已记录未采纳（需外部授权服务器）；当前 MRTR 仅布尔确认，无敏感凭据交互需求。
+- **token 长度泄露**：`constant_time_eq` 用 `a.len() ^ b.len()` 初始化差异并逐字节比较到 max 长度，避免 early-exit，但长度本身仍可从网络请求长度观测（loopback 场景风险可忽略）。
+
+**验收**：`scripts/verify.sh` 全绿；bridge 27/27（新增 4 项）；生产依赖警告消除。
