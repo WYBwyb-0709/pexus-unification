@@ -489,7 +489,7 @@ pub fn ledger_safe_view(value: &serde_json::Value) -> serde_json::Value {
             serde_json::Value::Number(n) => {
                 serde_json::json!({"type": "number", "len": n.to_string().len()})
             }
-            serde_json::Value::Bool(b) => serde_json::json!({"type": "bool"}),
+            serde_json::Value::Bool(_) => serde_json::json!({"type": "bool"}),
             serde_json::Value::Null => serde_json::json!({"type": "null"}),
         }
     }

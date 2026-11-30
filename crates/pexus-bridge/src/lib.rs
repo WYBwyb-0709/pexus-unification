@@ -155,11 +155,8 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             .and_then(|m| m.get("tracestate"))
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        let baggage = meta
-            .as_ref()
-            .and_then(|m| m.get("baggage"))
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+        // [v0.7.0] 不再解析/回显 baggage：规范要求审计只记录服务端验证过的字段，
+        // caller-supplied baggage 无完整性校验且可能含敏感数据，直接忽略。
         let trace_correlation = traceparent
             .as_deref()
             .and_then(trace_id_from_traceparent)
@@ -178,7 +175,7 @@ impl<H: RpcHandler + 'static> Bridge<H> {
         // [v0.5.0 High] 急停后除控制面方法外一律拒绝，覆盖 stdio/HTTP/WS 所有入口。
         let control_plane = matches!(
             method,
-            "initialize" | "ping" | "pexus/halt" | "system/status" | "health"
+            "initialize" | "server/discover" | "ping" | "pexus/halt" | "system/status" | "health"
         );
         if self.is_halted() && !control_plane {
             return serde_json::json!({
@@ -188,6 +185,42 @@ impl<H: RpcHandler + 'static> Bridge<H> {
         }
 
         let result = match method {
+            // [v0.7.0] MCP 2026-07-28: server/discover 为 MUST 实现方法。
+            // 无状态发现：客户端可在发任何其他请求前一次性取回版本/能力/身份/指南，
+            // 也用于 stdio 向后兼容探测（见规范 server/discover）。
+            // 该方法声明 public 缓存 1 小时；serverInfo 为自报身份，客户端不得据此做安全决策。
+            "server/discover" => serde_json::json!({
+                "resultType": "complete",
+                "supportedVersions": [PROTOCOL_VERSION],
+                "capabilities": {
+                    "tools": {"listChanged": true},
+                    "resources": false,
+                    "completions": {},
+                    // [v0.7.0] 声明扩展支持，供客户端能力协商。
+                    "extensions": {
+                        "io.modelcontextprotocol/multiRoundTrip": true,
+                        "io.modelcontextprotocol/traceContext": true,
+                    },
+                },
+                "_meta": {
+                    "io.modelcontextprotocol/serverInfo": {
+                        "name": "pexus",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                },
+                "instructions": concat!(
+                    "Pexus 本地 Agent 运行时。使用顺序：先 tools/list（含 definitionsHash 可比对工具定义漂移），",
+                    "再 tools/call；副作用工具需确认，进入高权限模式走 pexus/mode（MRTR input_required）。",
+                    "用 _meta.traceparent 传递 W3C Trace Context 以串联溯源。",
+                    "Local agent runtime. Call tools/list first (compare definitionsHash to detect tool drift), ",
+                    "then tools/call; side-effecting tools require confirmation; enter elevated modes via ",
+                    "pexus/mode (MRTR input_required). Pass _meta.traceparent for W3C trace correlation."
+                ),
+                "ttlMs": 3_600_000,
+                "cacheScope": "public",
+                // [v0.7.0] 网关可据方法/名称路由，无需解析 body（SEP-2243）。
+                "transportHints": {"methodHeader": "Mcp-Method", "nameHeader": "Mcp-Name"},
+            }),
             "initialize" => {
                 // [v0.5.0] MCP 版本协商：客户端声明版本则回显，默认最新 2026-07-28。
                 let requested = params
@@ -475,7 +508,9 @@ impl<H: RpcHandler + 'static> Bridge<H> {
         serde_json::json!({
             "jsonrpc": "2.0", "id": id,
             "result": result,
-            "_meta": trace_meta(traceparent.as_deref(), tracestate.as_deref(), baggage.as_deref()),
+            // [v0.7.0] trace_meta 只回显经校验的 traceparent；baggage 为调用方
+            // 提供、无完整性校验且可能携带敏感 kv，不反射到响应（避免进入下游日志）。
+            "_meta": trace_meta(traceparent.as_deref(), tracestate.as_deref()),
         })
     }
 
@@ -666,7 +701,15 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                     return Ok(());
                 }
             };
-            let response = self.handle(&request);
+            // [v0.7.0 SEP-2243] Streamable HTTP 路由头镜像校验：
+            // 网关/客户端可用 Mcp-Method（所有 POST）与 Mcp-Name（tools/call、
+            // resources/read、prompts/get）声明意图；服务端处理 body 前必须校验
+            // 镜像值与 JSON-RPC body 一致，否则头/体可被拆开绕过策略路由
+            // （同类于 CVE-2026-59822 的伪造头认证绕过）。头存在但不一致 → -32600。
+            let response = match validate_mirror_headers(&headers, &request) {
+                Err(err) => err,
+                Ok(()) => self.handle(&request),
+            };
             write_http(&mut stream, 200, &response.to_string())?;
             return Ok(());
         }
@@ -757,21 +800,22 @@ fn base64_opaque(value: &serde_json::Value) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// [v0.5.0 SEP-414] 构造回显到响应顶层的 trace 元数据。
-fn trace_meta(
-    traceparent: Option<&str>,
-    tracestate: Option<&str>,
-    baggage: Option<&str>,
-) -> serde_json::Value {
+/// [v0.7.0 SEP-414 加固] 构造回显到响应顶层的 trace 元数据。
+///
+/// 只回显格式合法的 traceparent（trace-id 已用于 correlation，必须可信）；
+/// tracestate 做长度约束；caller-supplied 的 baggage 不回显——它无完整性校验、
+/// 可能含敏感数据，规范要求审计侧记录服务端验证过的字段而非原始 baggage。
+fn trace_meta(traceparent: Option<&str>, tracestate: Option<&str>) -> serde_json::Value {
     let mut m = serde_json::Map::new();
     if let Some(v) = traceparent {
-        m.insert("traceparent".into(), serde_json::json!(v));
+        if trace_id_from_traceparent(v).is_some() {
+            m.insert("traceparent".into(), serde_json::json!(v));
+        }
     }
     if let Some(v) = tracestate {
-        m.insert("tracestate".into(), serde_json::json!(v));
-    }
-    if let Some(v) = baggage {
-        m.insert("baggage".into(), serde_json::json!(v));
+        if v.len() <= 512 {
+            m.insert("tracestate".into(), serde_json::json!(v));
+        }
     }
     serde_json::Value::Object(m)
 }
@@ -799,6 +843,84 @@ fn actionable_error(code: &str, message: &str, tool: &str) -> serde_json::Value 
         "suggestion": suggestion,
         "example": {"jsonrpc": "2.0", "method": tool, "params": {}},
     })
+}
+
+/// [v0.7.0 SEP-2243] 校验 Streamable HTTP 路由头与 JSON-RPC body 的一致性。
+///
+/// 规范（2026-07-28 transport）：`Mcp-Method` 出现在所有 POST 请求；
+/// `Mcp-Name` 仅对 `tools/call` / `resources/read` / `prompts/get` 有意义，
+/// 不得出现在 `server/discover` / `tools/list`。服务端若处理 body，必须校验
+/// 镜像头值与 body 一致；网关须转发无法识别的 `Mcp-Param-*` 头。
+///
+/// 本实现：头缺失时不强制（兼容现有本地客户端与 stdio 迁移期）；头存在但
+/// 与 body 不一致时返回标准 `-32600 Invalid Request`，并给出精确字段名，
+/// 使被拆分的头/体无法绕过基于方法/名称的策略路由。
+fn validate_mirror_headers(
+    headers: &BTreeMapLower,
+    request: &serde_json::Value,
+) -> std::result::Result<(), serde_json::Value> {
+    let id = request
+        .get("id")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let method = request.get("method").and_then(|m| m.as_str()).unwrap_or("");
+
+    if let Some(header_method) = headers.get("mcp-method") {
+        if header_method != method {
+            return Err(serde_json::json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {
+                    "code": -32600,
+                    "message": "Mcp-Method header does not match JSON-RPC body method",
+                    "data": {
+                        "header": header_method,
+                        "body": method,
+                        "suggestion": "Mcp-Method 必须与请求 body 的 method 完全一致。"
+                    }
+                }
+            }));
+        }
+    }
+
+    // Mcp-Name 只对这三类方法合法；其余方法若携带则以 -32600 拒绝。
+    if let Some(header_name) = headers.get("mcp-name") {
+        let name_bearing = matches!(method, "tools/call" | "resources/read" | "prompts/get");
+        if !name_bearing {
+            return Err(serde_json::json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {
+                    "code": -32600,
+                    "message": "Mcp-Name header is not allowed for this method",
+                    "data": {
+                        "method": method,
+                        "header": header_name,
+                        "suggestion": "Mcp-Name 仅允许 tools/call、resources/read、prompts/get。"
+                    }
+                }
+            }));
+        }
+        let body_name = request
+            .get("params")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+            .unwrap_or("");
+        if header_name != body_name {
+            return Err(serde_json::json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {
+                    "code": -32600,
+                    "message": "Mcp-Name header does not match JSON-RPC body params.name",
+                    "data": {
+                        "header": header_name,
+                        "body": body_name,
+                        "suggestion": "Mcp-Name 必须与 params.name 完全一致。"
+                    }
+                }
+            }));
+        }
+    }
+
+    Ok(())
 }
 
 fn parse_headers(text: &str) -> BTreeMapLower {
@@ -1549,5 +1671,80 @@ mod tests {
             "resp={resp}"
         );
         server.join().unwrap();
+    }
+
+    // ===== [v0.7.0] MCP 2026-07-28 合规回归 =====
+
+    /// server/discover 为 MUST 方法：返回版本/能力/serverInfo/instructions/缓存语义。
+    #[test]
+    fn server_discover_returns_full_capabilities() {
+        let b = Bridge::new(Arc::new(MockHandler), None);
+        let r = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":"discover-1","method":"server/discover",
+            "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}
+        }));
+        assert_eq!(r["error"], serde_json::Value::Null);
+        assert_eq!(r["result"]["resultType"], "complete");
+        assert_eq!(r["result"]["supportedVersions"][0], PROTOCOL_VERSION);
+        assert_eq!(r["result"]["capabilities"]["tools"]["listChanged"], true);
+        assert_eq!(r["result"]["cacheScope"], "public");
+        assert_eq!(r["result"]["ttlMs"], 3_600_000);
+        assert_eq!(
+            r["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "pexus"
+        );
+        assert_eq!(
+            r["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
+            env!("CARGO_PKG_VERSION")
+        );
+        assert!(r["result"]["instructions"].as_str().unwrap().len() > 40);
+        // 发现方法在急停后仍可用（控制面）。
+        b.halt.store(true, Ordering::SeqCst);
+        let r2 = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"server/discover"
+        }));
+        assert_eq!(r2["result"]["resultType"], "complete");
+    }
+
+    /// SEP-2243 头/体镜像不一致必须被拒绝（-32600），一致时放行。
+    #[test]
+    fn mirror_header_mismatch_rejected() {
+        let mut headers = BTreeMapLower::new();
+        let ok = serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"echo"}
+        });
+        headers.insert("mcp-method".into(), "tools/call".into());
+        headers.insert("mcp-name".into(), "echo".into());
+        assert!(validate_mirror_headers(&headers, &ok).is_ok());
+
+        // 方法头不一致。
+        headers.insert("mcp-method".into(), "tools/list".into());
+        let err = validate_mirror_headers(&headers, &ok).unwrap_err();
+        assert_eq!(err["error"]["code"], -32600);
+
+        // 名称头不一致。
+        headers.insert("mcp-method".into(), "tools/call".into());
+        headers.insert("mcp-name".into(), "other".into());
+        let err = validate_mirror_headers(&headers, &ok).unwrap_err();
+        assert_eq!(err["error"]["code"], -32600);
+
+        // Mcp-Name 不允许出现在 server/discover。
+        let discover = serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"server/discover"
+        });
+        let err = validate_mirror_headers(&headers, &discover).unwrap_err();
+        assert_eq!(err["error"]["code"], -32600);
+    }
+
+    /// [v0.7.0 SEP-414] 非法 traceparent 不回显、不参与 correlation；baggage 不反射。
+    #[test]
+    fn trace_meta_ignores_invalid_traceparent_and_baggage() {
+        let meta = trace_meta(Some("not-a-traceparent"), Some("ro=1"));
+        assert!(meta.get("traceparent").is_none());
+        assert_eq!(meta["tracestate"], "ro=1");
+        let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let meta2 = trace_meta(Some(valid), None);
+        assert_eq!(meta2["traceparent"], valid);
     }
 }

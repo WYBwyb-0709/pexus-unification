@@ -11,6 +11,7 @@
     tools: [], events: [], filter: '', subagents: [],
     unify: null, models: [], online: false, credentials: [],
     ledgerEvents: [], traceFilter: null, // [v0.4.0] 可验证溯源：真实账本事件 + 因果链过滤
+    protocol: null, // [v0.7.0] server/discover 探测到的 MCP 协议版本
   };
 
   let requestSeq = 0;
@@ -34,13 +35,17 @@
 
   async function rpc(method, params) {
     const id = ++requestSeq;
-    const body = {
-      jsonrpc: '2.0', id, method,
-      params: Object.assign({ session: state.session, mode: state.mode }, params || {}),
-    };
+    const fullParams = Object.assign({ session: state.session, mode: state.mode }, params || {});
+    const body = { jsonrpc: '2.0', id, method, params: fullParams };
+    // [v0.7.0 SEP-2243] 发送路由镜像头，网关无需解析 body 即可策略路由；
+    // 服务端会校验其与 body 一致，头/体不一致将被拒绝（-32600）。
+    const headers = { 'Content-Type': 'application/json', 'Mcp-Method': method };
+    if (method === 'tools/call' && typeof fullParams.name === 'string') {
+      headers['Mcp-Name'] = fullParams.name;
+    }
     try {
       const res = await fetch('/mcp', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        method: 'POST', headers,
         body: JSON.stringify(body),
       });
       if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -557,6 +562,16 @@
     if (window.PexusMotion) await window.PexusMotion.start();
     renderTools(); renderEvents(); renderSubagents();
     setStatus(t('status.loading'));
+    // [v0.7.0] MCP 2026-07-28：先做无状态能力探测（server/discover），
+    // 记录协议版本供状态栏显示；失败不影响后续功能（向后兼容旧运行时）。
+    const discovery = await rpc('server/discover', {
+      _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
+    });
+    if (discovery && Array.isArray(discovery.supportedVersions)) {
+      state.protocol = discovery.supportedVersions[0];
+      const pv = $('protocol-info');
+      if (pv) pv.textContent = 'MCP ' + state.protocol;
+    }
     await refreshTools();
     await refreshSubagents();
     await refreshUnifyChat();

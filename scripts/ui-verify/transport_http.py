@@ -4,11 +4,17 @@ import json, urllib.request, concurrent.futures, sys
 
 URL = "http://127.0.0.1:8791/mcp"
 
-def rpc(method, params=None, rid=1):
+def rpc_raw(method, params=None, rid=1, extra_headers=None):
     data = json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}}).encode()
-    req = urllib.request.Request(URL, data=data, headers={"Content-Type": "application/json"})
+    headers = {"Content-Type": "application/json"}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(URL, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=10) as r:
         return json.loads(r.read())
+
+def rpc(method, params=None, rid=1, extra_headers=None):
+    return rpc_raw(method, params, rid, extra_headers)
 
 checks = []
 def check(name, cond, detail=""):
@@ -17,6 +23,22 @@ def check(name, cond, detail=""):
 
 init = rpc("initialize", {}, 1)
 check("HTTP initialize", init["result"]["serverInfo"]["name"] == "pexus", init["result"]["protocolVersion"])
+
+# [v0.7.0] MCP 2026-07-28 MUST 方法：server/discover
+disc = rpc("server/discover", {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}, 101)
+check("HTTP server/discover", disc["result"]["resultType"] == "complete"
+      and disc["result"]["supportedVersions"][0] == "2026-07-28"
+      and disc["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "pexus",
+      str(disc["result"].get("cacheScope", "")))
+
+# [v0.7.0] SEP-2243 头/体镜像：一致放行、不一致拒绝（-32600）
+hdr_ok = rpc("tools/call", {"name": "echo", "arguments": {"text": "mirror-ok"}}, 102,
+             {"Mcp-Method": "tools/call", "Mcp-Name": "echo"})
+check("HTTP 镜像头一致放行", "mirror-ok" in hdr_ok["result"]["content"][0]["text"], "")
+hdr_bad = rpc_raw("tools/call", {"name": "echo", "arguments": {"text": "x"}}, 103,
+                  {"Mcp-Method": "tools/list"})
+check("HTTP 镜像头不一致拒绝", hdr_bad.get("error", {}).get("code") == -32600,
+      str(hdr_bad.get("error", {}).get("code", "")))
 
 tools = rpc("tools/list", {}, 2)
 check("HTTP tools/list", len(tools["result"]["tools"]) > 0, f'{len(tools["result"]["tools"])} tools')

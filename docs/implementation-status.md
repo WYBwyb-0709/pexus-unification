@@ -450,3 +450,35 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 - **向后兼容**：MRTR 响应保留原 `content`/`error`/`isError`，旧客户端忽略新字段即可；`ledger_safe_view` 只改变落盘表示，不影响工具返回值；`PolicyDenied` 为新增事件类型（追加，非重命名）。
 
 **验收**：`scripts/verify.sh` 全绿（fmt、workspace 全量测试、WASM、Lean、GUI/移动端门禁）；bridge 18/18、core 34/34、types 31/31、runtime 25/25、unifychat 25/25、ledger 14/14、mesh 单元+e2e 全绿；发布前密钥扫描无泄露。
+
+---
+
+## §18.24 v0.7.0 — MCP 发现协议强制方法 + 路由头镜像校验 + Trace 净化
+
+> 轮次：网络调研 + 三路审查 + 加固（2026-11-30）。调研源：MCP Roadmap（下一版 2027-03-30）、MCP 2026-07-28 `server/discover` 规范、Vorp Labs MCP 运行时安全指南（2026-11-26，含 CISA KEV CVE-2026-59822）、NIST Agent Identity 十原则（2026-10-27）、OWASP Agentic Top 10、Anthropic/AAIF agent 工具设计统计。
+
+### 调研结论（规范/最佳实践 → 落地）
+
+| 规范/实践 | 要求 | 落地 |
+| --- | --- | --- |
+| `server/discover`（MCP 2026-07-28 MUST） | 服务器**必须**实现无状态发现：返回 `supportedVersions`/`capabilities`/`_meta['io.modelcontextprotocol/serverInfo']`/`instructions`，并支持缓存 | Bridge 新增 `server/discover` 方法：`resultType:complete`、`supportedVersions:["2026-07-28"]`、`capabilities`（含 `listChanged:true` + 扩展声明）、`serverInfo`、`instructions` 中英双语、`ttlMs:3_600_000`/`cacheScope:public`；加入控制面白名单（急停后仍可探测） |
+| SEP-2243 路由头镜像校验 | 服务端处理 body 前须校验 `Mcp-Method`（所有 POST）/`Mcp-Name`（tools/call 等）与 JSON-RPC body 一致；网关据此路由无需解析 body。头/体拆分可绕过策略路由（CVE-2026-59822 伪造头认证绕过同类） | HTTP `/mcp` 分支新增 `validate_mirror_headers`：头存在但与 body 不一致 → `-32600 Invalid Request`；`Mcp-Name` 仅允许 tools/call/resources/read/prompts/get；GUI rpc 自动发送镜像头 |
+| SEP-414 Trace 净化 | 审计只记录服务端验证过的字段，不把 caller-supplied baggage 原样落不可变日志 | `trace_meta` 只回显校验通过的 `traceparent`（`trace_id_from_traceparent` 严格格式校验）与限长 `tracestate`；**不再解析/回显 baggage**，避免反射无完整性、可含敏感 kv 的内容 |
+| Server Instructions（官方 2026-11 实践） | 服务端应在发现响应中提供 LLM 使用手册，降低工具误用 | `server/discover.instructions` 中英双语说明调用顺序、副作用确认、MRTR 与 trace 传递 |
+| stdio 兼容探测 | 同时支持新旧版客户端应先发 `server/discover` | GUI `boot()` 启动时调用 discover，记录协议版本到状态栏（`protocol-info`） |
+
+### 变更清单
+
+- `crates/pexus-bridge/src/lib.rs`：`server/discover` 方法 + 控制面白名单；`validate_mirror_headers` + HTTP 分支接入；`trace_meta` 净化（丢弃 baggage、校验 traceparent、限长 tracestate）；移除 `baggage` 解析；3 个新单测。
+- `crates/pexus-types/src/events.rs`：`ledger_safe_view` 中 `Bool(b)` → `Bool(_)` 消除未使用变量警告。
+- `scripts/ui-verify/transport_http.py`：`rpc_raw` 分离 + discover 检查 + 镜像头一致放行/不一致拒绝端到端验证。
+- `ui/src/app.js`、`ui/index.html`：rpc 发送 `Mcp-Method`/`Mcp-Name`；boot 做 discover 探测；新增 `protocol-info` 状态栏元素。
+
+### 边界与未采纳项
+
+- **强制要求头存在**：规范在 Streamable HTTP POST 上声明 `Mcp-Method`，但为兼容本地旧客户端与 stdio 迁移期，本实现采取「头存在则严格校验、缺失则放行」策略；头/体不一致一律拒绝，保留防绕过的核心安全属性。后续可在明确客户端基线后升级为强制。
+- **错误码分区**：JSON-RPC `-32020..-32099` 为 MCP 规范保留段；本实现新错误沿用标准 `-32600 Invalid Request`（语义最贴切），急停 `-32000` 为 JSON-RPC 通用 server error 段（合法），不改动以避免回归。
+- **NIST 十原则其余项**（独立 agent 身份、scope 衰减、短期可撤销令牌、签名委托）：本网关为 loopback 单用户本地模型，无远程 OAuth 授权服务器；沿用 v0.6 边界，不引入独立身份体系。
+- **Progressive discovery / Tools 结果形状重设计**：属 MCP 路线图（2027-03-30）在研项，尚未进入正式规范；本轮不前瞻实现。
+
+**验收**：`scripts/verify.sh` 全绿；bridge 21/21（新增 discover/头镜像/trace 净化 3 项）；HTTP 承载脚本新增 3 项端到端检查；JS/Python 语法门禁通过。
