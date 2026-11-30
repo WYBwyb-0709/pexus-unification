@@ -42,6 +42,9 @@ check("HTTP 镜像头不一致拒绝", hdr_bad.get("error", {}).get("code") == -
 
 tools = rpc("tools/list", {}, 2)
 check("HTTP tools/list", len(tools["result"]["tools"]) > 0, f'{len(tools["result"]["tools"])} tools')
+# [v0.8.0] 列表依赖会话 mode/session，必须 private（防跨授权上下文缓存旁路）。
+check("HTTP tools/list cacheScope=private", tools["result"].get("cacheScope") == "private",
+      str(tools["result"].get("cacheScope", "")))
 
 call = rpc("tools/call", {"name": "echo", "arguments": {"text": "http-hello"}}, 3)
 check("HTTP tools/call echo", "http-hello" in call["result"]["content"][0]["text"], "")

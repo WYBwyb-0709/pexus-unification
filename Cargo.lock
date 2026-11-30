@@ -3975,7 +3975,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-ask"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -3986,7 +3986,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-benchmark"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -3998,11 +3998,10 @@ dependencies = [
 
 [[package]]
 name = "pexus-bridge"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "base64 0.21.7",
  "parking_lot",
- "pexus-core",
  "pexus-types",
  "serde_json",
  "sha1 0.10.7",
@@ -4010,7 +4009,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-cli"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "clap",
  "pexus-benchmark",
@@ -4032,7 +4031,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-compat"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -4045,7 +4044,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-core"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "hex",
@@ -4059,7 +4058,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-desktop"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "eframe",
  "pexus-types",
@@ -4069,7 +4068,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-forge"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -4082,7 +4081,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-keyring"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "keyring",
  "parking_lot",
@@ -4091,7 +4090,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-ledger"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "chrono",
@@ -4107,7 +4106,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-mesh"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "base64 0.22.1",
@@ -4129,7 +4128,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-mirror"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "hex",
  "parking_lot",
@@ -4143,7 +4142,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-model"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -4155,11 +4154,11 @@ dependencies = [
 
 [[package]]
 name = "pexus-motion"
-version = "0.7.0"
+version = "0.8.0"
 
 [[package]]
 name = "pexus-plugin"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "hex",
@@ -4173,7 +4172,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-policy"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "parking_lot",
  "pexus-core",
@@ -4183,7 +4182,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-remote"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -4197,7 +4196,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-runtime"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -4225,7 +4224,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-subagent"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "parking_lot",
@@ -4236,7 +4235,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-sys"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "cc",
  "pexus-types",
@@ -4244,7 +4243,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-types"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "hex",
@@ -4258,7 +4257,7 @@ dependencies = [
 
 [[package]]
 name = "pexus-unifychat"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "chrono",
  "hex",

@@ -3,10 +3,11 @@
 //! 协议适配 / 会话管理 / 认证 / 因果字段传递（§3 / §11）。
 //! MCP 标准模式返回全量工具；PTC 返回核心 + 元工具；请求携带或生成 correlation_id。
 
+use std::collections::HashMap;
 use std::io::{BufRead, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pexus_types::agent::SubagentSpec;
@@ -21,6 +22,13 @@ pub trait RpcHandler: Send + Sync {
     /// 默认空串表示不支持；tools/list 会省略该字段。
     fn definitions_hash(&self) -> String {
         String::new()
+    }
+    /// [v0.8.0] tools/list 的缓存作用域。默认 `private`（安全降级）：
+    /// 工具列表按会话 mode/session 过滤，依赖调用者身份，共享网关**不得**跨授权
+    /// 上下文复用缓存（否则 PTC 收缩后的列表可能被错误地用于 Standard 会话）。
+    /// 仅当实现能保证列表对所有调用者完全一致时才可覆盖为 `public`。
+    fn tools_cache_scope(&self) -> &'static str {
+        "private"
     }
     fn call_tool(
         &self,
@@ -100,12 +108,20 @@ pub trait RpcHandler: Send + Sync {
     }
 }
 
+/// [v0.8.0] 重复工具调用检测阈值：同一 session+工具名+实参签名在单个 correlation
+/// 内重复达到该次数即判定为失控循环。默认 8，宽松以兼容正常重试（OWASP ASI08）。
+pub const DEFAULT_LOOP_THRESHOLD: usize = 8;
+
 /// Bridge。
 #[derive(Clone)]
 pub struct Bridge<H: RpcHandler + 'static> {
     handler: Arc<H>,
     halt: Arc<AtomicBool>,
     token: Option<String>,
+    /// [v0.8.0] 循环检测：key = (session, correlation, 工具签名) → 计数。
+    /// 按 correlation 分组，避免跨任务误伤；成功后可由调用方清除。
+    loop_counts: Arc<Mutex<HashMap<String, usize>>>,
+    loop_threshold: usize,
 }
 
 impl<H: RpcHandler + 'static> Bridge<H> {
@@ -114,7 +130,47 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             handler,
             halt: Arc::new(AtomicBool::new(false)),
             token,
+            loop_counts: Arc::new(Mutex::new(HashMap::new())),
+            loop_threshold: DEFAULT_LOOP_THRESHOLD,
         }
+    }
+
+    /// [v0.8.0] 配置循环检测阈值；0 表示关闭检测。
+    pub fn with_loop_threshold(mut self, threshold: usize) -> Self {
+        self.loop_threshold = threshold;
+        self
+    }
+
+    /// 清除某 correlation 的循环计数（任务完成/重试成功后调用）。
+    pub fn clear_loop_counts(&self, correlation: &str) {
+        if let Ok(mut m) = self.loop_counts.lock() {
+            m.retain(|k, _| !k.contains(correlation));
+        }
+    }
+
+    /// 记录一次工具调用签名，返回是否超过阈值。签名不含可变 trace 字段，
+    /// 保证语义相同的重复调用被归并（调研：避免 volatile 字段掩盖循环）。
+    fn note_tool_call(
+        &self,
+        session: &str,
+        correlation: &str,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> bool {
+        if self.loop_threshold == 0 {
+            return false;
+        }
+        let sig = format!("{}|{}|{}|{}", session, correlation, name, args);
+        let count = {
+            let mut m = match self.loop_counts.lock() {
+                Ok(m) => m,
+                Err(_) => return false, // 锁中毒时 fail-open，避免死锁拖垮服务
+            };
+            let c = m.entry(sig).or_insert(0);
+            *c += 1;
+            *c
+        };
+        count > self.loop_threshold
     }
 
     pub fn halt_flag(&self) -> Arc<AtomicBool> {
@@ -248,13 +304,14 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             "ping" => serde_json::json!({"pong": true}),
             "tools/list" => {
                 let tools = self.handler.list_tools(mode, &session);
-                // [v0.5.0 SEP-2549] 缓存语义 + [resultType] 完整响应，
-                // tools/list 是稳定只读集合，声明 public 缓存 5 分钟提升 prompt cache 命中。
+                // [v0.8.0 修正] 缓存语义：列表按 mode/session 过滤，依赖调用者身份，
+                // 必须是 private——共享网关跨授权上下文复用 public 缓存会让 PTC 的
+                // 收缩列表被错误地用于 Standard 会话（工具门禁旁路）。ttl 缩短到 60s。
                 let mut list = serde_json::json!({
                     "resultType": "complete",
                     "tools": tools,
-                    "ttlMs": 300_000,
-                    "cacheScope": "public",
+                    "ttlMs": 60_000,
+                    "cacheScope": self.handler.tools_cache_scope(),
                 });
                 // [v0.6.0 High] 暴露定义基线哈希：客户端可缓存比对，
                 // 哈希变化即表明工具 schema/description/权限被静默替换（rug pull）。
@@ -278,6 +335,26 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or(serde_json::json!({}));
+                // [v0.8.0 OWASP ASI08] 失控循环检测：同一 session+correlation+签名
+                // 重复超过阈值即拒绝，防止注入诱导的无限重试放大副作用/成本。
+                // 放在 guard 之前——连执行都不进入，避免重复副作用。
+                if self.note_tool_call(&session, &correlation, name, &args) {
+                    return serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {
+                            "resultType": "complete",
+                            "content": [{"type":"text","text":"检测到重复工具调用循环，已阻断"}],
+                            "isError": true,
+                            "error": actionable_error(
+                                "LOOP_DETECTED",
+                                &format!("工具 {name} 在本次因果链内重复调用超过 {} 次", self.loop_threshold),
+                                name,
+                            ),
+                            "correlation_id": correlation,
+                        },
+                        "_meta": trace_meta(traceparent.as_deref(), tracestate.as_deref()),
+                    });
+                }
                 match self.handler.call_tool(name, args, &ctx, mode) {
                     Ok(r) => {
                         // [v0.4.0] MCP 最佳实践：同时返回结构化内容与文本表示，
@@ -585,6 +662,9 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                         handler: self.handler.clone(),
                         halt: self.halt.clone(),
                         token: self.token.clone(),
+                        // [v0.8.0] 共享循环计数：同一 session 的并发请求须统一检测。
+                        loop_counts: self.loop_counts.clone(),
+                        loop_threshold: self.loop_threshold,
                     };
                     let active = active.clone();
                     std::thread::spawn(move || {
@@ -835,6 +915,9 @@ fn actionable_error(code: &str, message: &str, tool: &str) -> serde_json::Value 
             "该操作进入高权限模式需显式确认：在 params 中传入 \"confirm\": true 后重试。"
         }
         "HALTED" => "运行时已急停，需显式恢复后再调用工具。",
+        "LOOP_DETECTED" => {
+            "疑似失控循环：停止重复相同调用，检查上一次结果；确需重试请更换 correlation_id 开启新因果链。"
+        }
         _ => "核对请求格式（JSON-RPC 2.0）与参数后重试。",
     };
     serde_json::json!({
@@ -1407,8 +1490,9 @@ mod tests {
         let b = Bridge::new(Arc::new(MockHandler), None);
         let list = b.handle(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
         assert_eq!(list["result"]["resultType"], "complete");
-        assert_eq!(list["result"]["cacheScope"], "public");
-        assert_eq!(list["result"]["ttlMs"], 300_000);
+        // [v0.8.0] 列表依赖会话 mode/session，必须 private（防跨授权上下文缓存）。
+        assert_eq!(list["result"]["cacheScope"], "private");
+        assert_eq!(list["result"]["ttlMs"], 60_000);
         let unknown =
             b.handle(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"no/such/method"}));
         assert_eq!(unknown["error"]["code"], -32601);
@@ -1746,5 +1830,52 @@ mod tests {
         let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
         let meta2 = trace_meta(Some(valid), None);
         assert_eq!(meta2["traceparent"], valid);
+    }
+
+    // ===== [v0.8.0] 审查加固回归 =====
+
+    /// tools/list 依赖会话身份，必须 private（防共享网关跨授权上下文缓存）。
+    #[test]
+    fn tools_list_cache_scope_is_private() {
+        let b = Bridge::new(Arc::new(MockHandler), None);
+        let r = b.handle(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
+        assert_eq!(r["result"]["cacheScope"], "private");
+        assert_eq!(r["result"]["ttlMs"], 60_000);
+        // server/discover 与列表不同：对所有调用者一致，可 public。
+        let d = b.handle(&serde_json::json!({"jsonrpc":"2.0","id":2,"method":"server/discover"}));
+        assert_eq!(d["result"]["cacheScope"], "public");
+    }
+
+    /// 失控循环检测：同一 correlation 重复相同签名超阈值即阻断，
+    /// 不同 correlation / 关闭阈值不受影响。
+    #[test]
+    fn runaway_loop_is_detected_and_configurable() {
+        let b = Bridge::new(Arc::new(MockHandler), None).with_loop_threshold(3);
+        let call = |corr: &str| {
+            b.handle(&serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"echo","arguments":{"text":"same"},
+                          "correlation_id":corr}
+            }))
+        };
+        // 前 3 次正常，第 4 次起被阻断。
+        for _ in 0..3 {
+            assert_ne!(call("run-A")["result"]["isError"], true);
+        }
+        let blocked = call("run-A");
+        assert_eq!(blocked["result"]["isError"], true);
+        assert_eq!(blocked["result"]["error"]["code"], "LOOP_DETECTED");
+        // 不同 correlation 是独立因果链，不误伤。
+        assert_ne!(call("run-B")["result"]["isError"], true);
+        // 关闭检测后不再阻断。
+        let b2 = Bridge::new(Arc::new(MockHandler), None).with_loop_threshold(0);
+        for _ in 0..6 {
+            let r = b2.handle(&serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"tools/call",
+                "params":{"name":"echo","arguments":{"text":"same"},
+                          "correlation_id":"run-C"}
+            }));
+            assert_ne!(r["result"]["isError"], true);
+        }
     }
 }

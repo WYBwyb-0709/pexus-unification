@@ -482,3 +482,35 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 - **Progressive discovery / Tools 结果形状重设计**：属 MCP 路线图（2027-03-30）在研项，尚未进入正式规范；本轮不前瞻实现。
 
 **验收**：`scripts/verify.sh` 全绿；bridge 21/21（新增 discover/头镜像/trace 净化 3 项）；HTTP 承载脚本新增 3 项端到端检查；JS/Python 语法门禁通过。
+
+---
+
+## §18.25 v0.8.0 — tools/list 缓存作用域修正 + 失控循环检测 + 依赖最小面
+
+> 轮次：网络调研 + 审查 + 加固（2026-11-30）。调研源：MCP Roadmap（Agentic Messaging：Tasks SEP-2663 / subscriptions-listen；下一版 2027-03-30）、MCP 工具发现规范（pagination / cacheScope public-vs-private）、OWASP Agentic Top 10（ASI08 级联失败、ASI03 身份特权滥用、ASI04 供应链）、NIST Agent Identity 十原则、agent 成本控制实践（repeated-signature 检测 / 预算 / kill switch，含 $6531 真实失控账单案例）、渐进式发现（<20 工具无需强上）。
+
+### 调研结论（规范/实践 → 落地）
+
+| 规范/实践 | 要求 | 落地 |
+| --- | --- | --- |
+| `cacheScope` 语义（MCP 工具发现规范） | `public` 仅当列表对所有调用者相同；依赖请求者（如按 scope/mode 过滤）必须 `private`，共享网关不得跨授权上下文复用 | **修正真实缺陷**：`tools/list` 按 mode/session 过滤（PTC 15→6）却声明 `public`，存在跨上下文旁路风险；新增 `RpcHandler::tools_cache_scope()` 默认 `private`，ttl 5min→60s；`server/discover` 保持 `public`（对所有调用者一致） |
+| OWASP ASI08 级联失败 + runaway loop | 对重复工具签名检测并熔断；防止注入诱导的无限重试放大副作用/成本 | Bridge 层新增循环检测：`session+correlation+name+args` 签名计数，超阈值（默认 8，可配置/可关闭）返回 `LOOP_DETECTED` 结构化错误，在执行/guard 之前阻断；按 correlation 分组避免跨任务误伤 |
+| OWASP ASI04 供应链最小面 | 移除未使用依赖，缩小攻击面 | 移除 bridge 未使用的 `pexus-core` 依赖（消除 `unused dependency` 警告） |
+| Agent 循环检测最佳实践 | 签名**不得包含 volatile 字段**（如 trace/correlation）否则掩盖循环；但需按任务分组 | 签名排除 correlation（用 args 内容），计数 key 含 correlation 做任务隔离——兼顾「归并语义重复」与「不跨任务误伤」 |
+| 渐进式发现 / Tasks / subscriptions-listen | 官方路线图在研（SEP-2663 Tasks、分页 nextCursor、listChanged 通知流）；<20 工具无需强上 | 本轮不前瞻实现：当前 15 工具 <20，全量注册开销可接受；Tasks/订阅推送属 2027-03-30 路线图，记录待跟进 |
+
+### 变更清单
+
+- `crates/pexus-bridge/src/lib.rs`：新增 `tools_cache_scope()` trait 方法（默认 private）；`tools/list` 修正缓存语义；Bridge 新增 `loop_counts`/`loop_threshold` 与 `note_tool_call`/`clear_loop_counts`/`with_loop_threshold`；`tools/call` 入 guard 前做循环检测；`actionable_error` 加 `LOOP_DETECTED`；2 个新单测。
+- `crates/pexus-bridge/Cargo.toml`：移除未使用 `pexus-core`。
+- `scripts/ui-verify/transport_http.py`：新增 `cacheScope=private` 端到端检查。
+- `docs/implementation-status.md`：追加本轮记录。
+
+### 边界与未采纳项
+
+- **循环检测 vs 网络层限流**：v0.6 未采纳的是「网络层请求限流」（loopback 单用户误伤风险高）；本轮采纳的是「应用层重复签名检测」——针对 agent 失控循环，语义不同。阈值默认 8 宽松、可通过 `with_loop_threshold(0)` 关闭，避免误伤批量处理。
+- **签名 args 归一化**：当前用 `serde_json::Value` 的默认序列化（无 `preserve_order` feature 时对象键有序），语义等价的调用可归并；未做深度规范化（如数组顺序无关），属后续增强。
+- **Tasks(SEP-2663) / subscriptions-listen / nextCursor 分页**：属 MCP 路线图在研项，当前 15 工具规模无需；记录待跟进，不在本轮过度设计。
+- **per-run token/cost 预算**：预算字段存在于 `SubagentSpec.budget`，但运行时未强制执行 token/cost 累计（本地 stdio/loopback 模型成本由宿主侧控制）；本轮不引入内部计价。
+
+**验收**：`scripts/verify.sh` 全绿；bridge 23/23（新增 cacheScope/循环检测 2 项）；HTTP 承载新增 1 项（共 16 项）；依赖警告消除。
