@@ -13,6 +13,8 @@ pub mod tool;
 
 // 常用类型在 crate 根重导出，方便跨模块引用。
 pub use policy::{Decision, Permission, PolicyRule};
+// [v0.10.0] 工具结果可信边界：清洗 + 不可信围栏，供 bridge 在 text 表示上使用。
+pub use tool::{fence_untrusted, sanitize_tool_text, SanitizedText};
 pub use tool::{ToolCall, ToolDescriptor, ToolResult, ToolSchema};
 
 use serde::{Deserialize, Serialize};

@@ -428,9 +428,14 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                         } else {
                             r.content.clone()
                         };
+                        // [v0.10.0] 工具结果是不可信输入：text 表示剥离隐藏控制符/HTML
+                        // 注释并加 UNTRUSTED_TOOL_DATA 围栏，防止间接提示注入；
+                        // structuredContent 保留原始结构，供 Agent 直接消费。
+                        let clean = pexus_types::sanitize_tool_text(&r.content.to_string());
+                        let fenced = pexus_types::fence_untrusted(&clean.text, clean.stripped);
                         let mut out = serde_json::json!({
                             "resultType": "complete",
-                            "content": [{"type": "text", "text": r.content.to_string()}],
+                            "content": [{"type": "text", "text": fenced}],
                             "structuredContent": structured,
                             "isError": !r.ok,
                             "correlation_id": correlation,

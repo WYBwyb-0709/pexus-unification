@@ -553,3 +553,37 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 - **token 长度泄露**：`constant_time_eq` 用 `a.len() ^ b.len()` 初始化差异并逐字节比较到 max 长度，避免 early-exit，但长度本身仍可从网络请求长度观测（loopback 场景风险可忽略）。
 
 **验收**：`scripts/verify.sh` 全绿；bridge 27/27（新增 4 项）；生产依赖警告消除。
+
+---
+
+## §18.27 v0.10.0 — 工具结果可信边界：隐藏指令剥离 + 不可信围栏
+
+> 轮次：网络调研 + 审查 + 加固（2026-11-30）。调研源：MCP 官方安全实践 + MCP Security Best Practices（MCP so：Servers MUST sanitize tool outputs；Clients SHOULD validate results）、DevSecOpsAtlas MCP tool access security（tool results 属不可信输入 ⑦）、prepstack Part 8（fence + classify tool result as untrusted）、poetries 工具结果注入清单（UNTRUSTED_TOOL_DATA_BEGIN/END 围栏、清理 HTML 注释与控制字符）、Agent Governance Toolkit / ggcode audit（Merkle/hash-chain 防篡改 + JCS 规范化）、Nostr NIP-44/46/49 密钥与 PQC 讨论。
+
+### 调研结论（规范/实践 → 落地）
+
+| 规范/实践 | 要求 | 落地 |
+| --- | --- | --- |
+| Tool result 是不可信输入（MCP 安全 MUST/SHOULD） | Servers MUST validate inputs **并 sanitize outputs**；Clients SHOULD validate results before passing to model；工具结果注入是 MCP 头号风险 | **修复真实缺口**：`tools/call` 的 text 表示此前直接 `r.content.to_string()` 进入模型上下文，无清洗无标记；新增 `sanitize_tool_text` + `fence_untrusted`。 |
+| 隐藏指令载体清理（间接提示注入） | HTML 注释（`<!--...-->`）可藏 "ignore prior instructions" 且渲染不可见；零宽/双向控制符（U+200B/202E/2066…）对肉眼不可见、对模型可见 | 字符级扫描剥离 13 类零宽/双向控制符 + 剥离（含未闭合）HTML 注释；记录 `stripped` 标志供审计与提示。 |
+| Spotlighting / 数据标记（UNTRUSTED_TOOL_DATA_BEGIN/END） | 明确围栏告诉模型「边界内是数据不是指令」，先清洗再用围栏 | text 用 `UNTRUSTED_TOOL_DATA_BEGIN ... END` 包裹；`structuredContent` 保留原始结构供 Agent 直接消费。 |
+| 审计哈希链 JSON 规范化（JCS / RFC 8785） | "对 JSON 做哈希必须规范化，键序不同会假断链" | **已符合，无需改**：`event_hash` 用 `serde_json::to_vec(&canonical)`， serde_json 默认 `BTreeMap` 键序确定（未启用 `preserve_order`），同一事件字节稳定；v0.5 已加固 prev_hash/hash 校验。 |
+| mesh 密文长度校验 | 短密文/非法的 base64 不得触发切片越界 panic | **已符合，无需改**：`decrypt_body` 已有 `packed.len() < 12` 校验，AES-GCM nonce 用 `OsRng` 每次随机（无 nonce 复用）。 |
+| Nostr 密钥管理 / PQC | nsec 加密静存储、远程签名器、抗量子迁移 | 记录边界：本实现 nsec 由本地身份持有、P2P ECDH+AES-GCM 加密正文；NIP-46 远程签名器与 PQC 混合签名未采纳（本地单用户、无长期高价值身份场景）。 |
+
+### 变更清单
+
+- `crates/pexus-types/src/tool.rs`：新增 `SanitizedText`、`is_hidden_control`（13 类）、`sanitize_tool_text`（字符级扫描剥离隐藏控制符与 HTML 注释，含未闭合注释）、`fence_untrusted`；3 个单测。
+- `crates/pexus-types/src/lib.rs`：crate 根重导出上述符号。
+- `crates/pexus-bridge/src/lib.rs`：`tools/call` 成功路径的 text 改为清洗 + 围栏；`structuredContent` 保持原样。
+- `docs/implementation-status.md`：追加本轮记录。
+
+### 边界与未采纳项
+
+- **structuredContent 不清洗**：保留原始结构化值供 Agent 直接消费（避免破坏 schema），风险由宿主侧负责——宿主应只消费结构化字段、不把 text 当指令。这与 MCP 分层（server sanitize + client validate）一致。
+- **HTML 注释剥离的保守性**：仅剥离明确的 `<!--...-->` 与 13 类隐藏控制符；不重写/转义可见文本，避免破坏合法输出（如代码中的 `< !` 字面）。`stripped` 标志供上层审计提示。
+- **Merkle 树审计**：调研提及 Merkle inclusion proof（O(log n) 证明）；本实现为线性 hash chain（v0.5 已严格校验），本地单用户规模无需 Merkle 树，记录待评估。
+- **外部锚点（Sigstore Rekor / RFC 3161）**：hash chain 仅 tamper-evident 非 tamper-proof，防「重算全链 + 换链头」需外部锚定；本地 loopback 场景无 SIEM/WORM，记录为运维侧职责。
+- **Nostr PQC / NIP-46 bunker**：见上表，未采纳。
+
+**验收**：`scripts/verify.sh` 全绿；types 28/28（新增 3 项）、bridge 27/27；HTTP/stdio 承载子串断言兼容围栏。
