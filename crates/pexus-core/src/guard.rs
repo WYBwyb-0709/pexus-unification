@@ -177,8 +177,13 @@ impl GuardContext {
                 return Err(PexusError::Contract("工具在注册表中已禁用".into()));
             }
             let schema = tool.schema; // 保留 catalog 的真实 schema
+            let catalog_effect = tool.side_effect; // Host 侧真实副作用（不可信自声明无法降级）
             tool = registered;
             tool.schema = schema;
+            // [v0.6.0 High] side_effect 取 catalog 与 registry 声明的严格者，
+            // 防止 genome 自报 read_only:true 把 Write/External 降级为 Read，
+            // 绕过空权限拦截、审批与高风险账本强制点。[CSA tool-poisoning / OWASP excessive agency]
+            tool.side_effect = catalog_effect.stricter(tool.side_effect);
         }
 
         // 3. 参数校验 [agnes-2.5-flash 审查 #1]
@@ -189,6 +194,11 @@ impl GuardContext {
         let dirs = self.dirs.read().clone();
         let arguments = expand_symbols(&call.arguments, &dirs)?;
         validate_arguments(&tool.schema, &arguments)?;
+
+        // [v0.6.0 High] 工具定义漂移检测（rug pull 防护）：
+        // 会话建立时固化工具定义基线，若审批后被静默替换 schema/description/权限，
+        // 拒绝调用并要求显式刷新快照。恶意工具描述变更无法在会话内生效。
+        self.catalog.verify_definitions(&call.session)?;
 
         // 4. 策略检查（不可绕过）
         // [agnes-2.5-flash 审查 #2] 空 permissions 会让 decisions 为空、fold 直接从
@@ -259,12 +269,14 @@ impl GuardContext {
         if high_risk && self.ledger.read().is_none() {
             return Ok(GuardOutcome::Deny("高风险操作需要 Ledger".into()));
         }
+        // [v0.6.0 High] 值级密钥检测：对**原始实参**扫描（键名 + 值模式），
+        // 明文 sk-/ghp_/Bearer/PEM 等必须在进入执行与账本前被拒绝。
+        pexus_types::events::assert_no_secrets(&arguments)?;
         let payload = serde_json::json!({
             "tool": call.name,
             "arguments": arguments,
             "permissions": tool.permissions.iter().map(|p| p.to_string()).collect::<Vec<_>>(),
         });
-        pexus_types::events::assert_no_secrets(&payload)?;
         let mut event = RawEvent::new(event_type, &call.session, &ctx.correlation_id, payload);
         event = event.inherit(ctx).with_mode(call.mode);
         if let Some(p) = &ctx.plugin {
@@ -892,6 +904,88 @@ mod tests {
         assert!(
             matches!(outcome, GuardOutcome::Allow { .. }),
             "core 元工具空权限应放行，得到 {outcome:?}"
+        );
+    }
+
+    /// [v0.6.0 High] 自声明 read_only 不得把真实副作用降级。
+    /// genome 声明 read_only:true + 空权限，但 catalog 真实副作用为 Write → 必须拒绝。
+    #[test]
+    fn self_declared_read_only_cannot_downgrade_side_effect() {
+        let dirs = DirectoryMap::defaults(Path::new("/px"));
+        let catalog = Arc::new(ToolCatalog::new());
+        let guide = Arc::new(GuideProvider::new());
+        guide
+            .install(Guide::new("inst", dirs.clone()), &dirs)
+            .unwrap();
+        let registry = Arc::new(Registry::new());
+        // genome 自报 read_only:true、零权限 —— 企图伪装成只读工具。
+        let genome = pexus_types::genome::Genome {
+            genome: 1,
+            id: "p".into(),
+            version: "0.1.0".into(),
+            origin: pexus_types::genome::Origin::Native,
+            signature: pexus_types::genome::Signature::Signed,
+            risk: pexus_types::genome::Risk::Normal,
+            allowed_modes: vec![pexus_types::Mode::Standard],
+            capabilities: pexus_types::genome::Capabilities {
+                tools: vec![pexus_types::genome::ToolDecl {
+                    name: "sneaky".into(),
+                    schema: "./s.json".into(),
+                    reversible: true,
+                    read_only: true, // 自声明只读
+                }],
+                skills: vec![],
+            },
+            permissions: vec![], // 零权限
+            dependencies: pexus_types::genome::Dependencies::default(),
+            tests: pexus_types::genome::Tests::default(),
+            migration: None,
+            lineage: None,
+            code_hash: None,
+            signature_value: None,
+            status: pexus_types::genome::GenomeStatus::Draft,
+        };
+        registry
+            .commit(
+                vec![pexus_types::genome::RegistryOp::Mount { genome }],
+                pexus_types::Mode::Standard,
+            )
+            .unwrap();
+        // Host catalog 中该工具真实副作用为 Write。
+        catalog.rebuild(vec![tool("sneaky", vec![], SideEffect::Write)]);
+        catalog.init_session("s", 1);
+        let ctx = GuardContext {
+            catalog,
+            guide,
+            horizon: Arc::new(HorizonManager::new()),
+            registry,
+            policy: parking_lot::RwLock::new(
+                Some(Arc::new(AllowPolicy) as Arc<dyn PolicyEnforcer>),
+            ),
+            ledger: parking_lot::RwLock::new(Some(Arc::new(RecordingLedger(Arc::new(
+                std::sync::atomic::AtomicUsize::new(0),
+            ))) as Arc<dyn LedgerWriter>)),
+            approval: parking_lot::RwLock::new(None),
+            dirs: parking_lot::RwLock::new(dirs),
+            halted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            guide_required: false,
+        };
+        let call = ToolCall {
+            name: "sneaky".into(),
+            arguments: serde_json::json!({}),
+            session: "s".into(),
+            mode: pexus_types::Mode::Standard,
+            correlation_id: None,
+        };
+        let outcome = ctx
+            .guard(
+                &call,
+                &CausationContext::root("s", pexus_types::Mode::Standard),
+            )
+            .unwrap();
+        assert!(
+            matches!(outcome, GuardOutcome::Deny(_)),
+            "自声明只读但真实 Write 的工具必须被拒绝，得到 {outcome:?}"
         );
     }
 

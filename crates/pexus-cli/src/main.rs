@@ -206,7 +206,7 @@ enum AuthAction {
     Setup {
         /// provider id（agnes / pollinations / deepseek），省略则列出可选
         provider: String,
-        /// 直接给 key（不留 shell 历史请用 --stdin）
+        /// 直接给 key（不推荐：会出现在 shell 历史与 ps 输出中；请用 --stdin）
         #[arg(long, conflicts_with = "stdin")]
         key: Option<String>,
         /// 从标准输入读取 key（推荐：不进 shell 历史）
@@ -490,6 +490,11 @@ fn run() -> pexus_types::Result<()> {
                     }
                     trimmed
                 } else if let Some(k) = key {
+                    // [v0.6.0 Medium] 明确警告明文 key 的暴露面，引导改用 --stdin。
+                    eprintln!(
+                        "警告：--key 会把密钥暴露在 shell 历史与其他进程的 ps 输出中；\
+                         建议改用 --stdin 或环境变量。"
+                    );
                     k.trim().to_string()
                 } else {
                     String::new()

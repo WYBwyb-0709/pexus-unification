@@ -17,6 +17,11 @@ use pexus_types::{Mode, PexusError, Result};
 /// RPC 请求处理接口。由 Runtime 实现并注入。
 pub trait RpcHandler: Send + Sync {
     fn list_tools(&self, mode: Mode, session: &str) -> Vec<ToolDescriptor>;
+    /// [v0.6.0 High] 当前工具定义基线哈希，供客户端检测 rug pull（定义漂移）。
+    /// 默认空串表示不支持；tools/list 会省略该字段。
+    fn definitions_hash(&self) -> String {
+        String::new()
+    }
     fn call_tool(
         &self,
         name: &str,
@@ -198,7 +203,8 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                     "protocolVersion": requested.unwrap_or(PROTOCOL_VERSION),
                     "serverInfo": {"name": "pexus", "version": env!("CARGO_PKG_VERSION")},
                     "capabilities": {
-                        "tools": {"listChanged": false},
+                        // [v0.6.0] 工具定义可变更，声明 listChanged 让客户端感知漂移。
+                        "tools": {"listChanged": true},
                         "resources": false,
                         "completions": {},
                     },
@@ -211,12 +217,19 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                 let tools = self.handler.list_tools(mode, &session);
                 // [v0.5.0 SEP-2549] 缓存语义 + [resultType] 完整响应，
                 // tools/list 是稳定只读集合，声明 public 缓存 5 分钟提升 prompt cache 命中。
-                serde_json::json!({
+                let mut list = serde_json::json!({
                     "resultType": "complete",
                     "tools": tools,
                     "ttlMs": 300_000,
                     "cacheScope": "public",
-                })
+                });
+                // [v0.6.0 High] 暴露定义基线哈希：客户端可缓存比对，
+                // 哈希变化即表明工具 schema/description/权限被静默替换（rug pull）。
+                let dh = self.handler.definitions_hash();
+                if !dh.is_empty() {
+                    list["definitionsHash"] = serde_json::json!(dh);
+                }
+                list
             }
             "tools/call" => {
                 let name = params.get("name").and_then(|n| n.as_str()).unwrap_or("");
@@ -369,17 +382,65 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                     // [v0.5.0 High] confirm 由调用方显式传入，缺省 false；
                     // 进入 Creative/Benchmark 等高权限模式必须显式确认，不得硬编码 true。
                     Some(t) => {
+                        // [v0.6.0] MCP 2026-07-28 MRTR：进入高权限模式需要用户输入时，
+                        // 返回 input_required + elicitation 请求；客户端带 inputResponses
+                        // 重试（id 必须不同）。requestState 仅作 opaque 回显，不是认证依据。
+                        let input_accept = params
+                            .get("inputResponses")
+                            .and_then(|r| r.get("confirm_mode"))
+                            .and_then(|r| r.get("action"))
+                            .and_then(|a| a.as_str())
+                            == Some("accept");
                         let confirm = params
                             .get("confirm")
                             .and_then(|c| c.as_bool())
-                            .unwrap_or(false);
+                            .unwrap_or(false)
+                            || input_accept;
                         match self.handler.set_mode(&session, t, confirm) {
-                            Ok(_) => serde_json::json!({"mode": t.as_str()}),
-                            // 确认缺失属可行动的业务错误：用 isError + 建议，教 Agent 补 confirm。
+                            Ok(_) => {
+                                serde_json::json!({"mode": t.as_str(), "resultType": "complete"})
+                            }
+                            Err(e) if t.requires_confirmation_to_enter() && !confirm => {
+                                // MRTR InputRequiredResult：form 模式收集布尔确认。
+                                // requestState 把「目标模式 + correlation」opaque 编码回显；
+                                // 服务端下一次调用仍以会话真实状态为准，不信任此字段做鉴权。
+                                let state = base64_opaque(&serde_json::json!({
+                                    "mode": t.as_str(), "correlation": correlation,
+                                }));
+                                serde_json::json!({
+                                    "resultType": "input_required",
+                                    "isError": true,
+                                    "inputRequests": {
+                                        "confirm_mode": {
+                                            "method": "elicitation/create",
+                                            "params": {
+                                                "mode": "form",
+                                                "message": e.to_string(),
+                                                "requestedSchema": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "confirm": {
+                                                            "type": "boolean",
+                                                            "description": "确认切换到更高权限模式"
+                                                        }
+                                                    },
+                                                    "required": ["confirm"]
+                                                }
+                                            }
+                                        }
+                                    },
+                                    "requestState": state,
+                                    // 兼容旧客户端：保留可读错误与建议。
+                                    "content": [{"type":"text","text":e.to_string()}],
+                                    "error": actionable_error("CONFIRM_REQUIRED", &e.to_string(), "pexus/mode"),
+                                    "correlation_id": correlation,
+                                })
+                            }
                             Err(e) => serde_json::json!({
                                 "content": [{"type":"text","text":e.to_string()}],
                                 "isError": true,
-                                "error": actionable_error("CONFIRM_REQUIRED", &e.to_string(), "pexus/mode"),
+                                "error": actionable_error("MODE_ERROR", &e.to_string(), "pexus/mode"),
+                                "correlation_id": correlation,
                             }),
                         }
                     }
@@ -685,6 +746,15 @@ fn valid_tool_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.')
+}
+
+/// [v0.6.0 MRTR] 把请求状态编码为 opaque base64 字符串。
+/// 规范明确 requestState 只能由客户端原样回显，服务端不得把它当作认证依据；
+/// 本实现下次调用仍以会话真实模式为准，请求状态仅用于携带目标模式与关联 ID。
+fn base64_opaque(value: &serde_json::Value) -> String {
+    use base64::Engine;
+    let bytes = serde_json::to_vec(value).unwrap_or_default();
+    base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
 /// [v0.5.0 SEP-414] 构造回显到响应顶层的 trace 元数据。
@@ -1306,6 +1376,69 @@ mod tests {
             "jsonrpc":"2.0","id":2,"method":"pexus/mode","params":{"target":"creative","confirm":true}
         }));
         assert_eq!(*handler.0.read(), Some(true));
+    }
+
+    /// [v0.6.0] MCP 2026-07-28 MRTR：高权限模式需用户输入时返回 input_required，
+    /// 客户端带 inputResponses 重试（confirm 被隐式给出），requestState 为 opaque 回显。
+    #[test]
+    fn mode_confirm_uses_mrtr_input_required() {
+        struct NeedConfirm(parking_lot::RwLock<Vec<bool>>);
+        impl RpcHandler for NeedConfirm {
+            fn list_tools(&self, _: Mode, _: &str) -> Vec<ToolDescriptor> {
+                vec![]
+            }
+            fn call_tool(
+                &self,
+                _: &str,
+                _: serde_json::Value,
+                _: &CausationContext,
+                _: Mode,
+            ) -> Result<ToolResult> {
+                Ok(ToolResult::success(serde_json::json!({})))
+            }
+            fn guide(&self, _: &str) -> String {
+                "guide".into()
+            }
+            fn set_mode(&self, _: &str, _: Mode, confirm: bool) -> Result<()> {
+                self.0.write().push(confirm);
+                if confirm {
+                    Ok(())
+                } else {
+                    Err(PexusError::Permission(
+                        "进入 creative 模式需要显式确认".into(),
+                    ))
+                }
+            }
+            fn current_mode(&self, _: &str) -> Mode {
+                Mode::Standard
+            }
+        }
+        let handler = Arc::new(NeedConfirm(parking_lot::RwLock::new(vec![])));
+        let b = Bridge::new(handler.clone(), None);
+        // 首次：未确认 → input_required + elicitation 请求。
+        let first = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"pexus/mode","params":{"target":"creative"}
+        }));
+        let r = &first["result"];
+        assert_eq!(r["resultType"], "input_required", "r={r}");
+        assert_eq!(
+            r["inputRequests"]["confirm_mode"]["method"],
+            "elicitation/create"
+        );
+        assert_eq!(r["inputRequests"]["confirm_mode"]["params"]["mode"], "form");
+        assert!(r["requestState"].as_str().is_some_and(|s| !s.is_empty()));
+        // 重试：带 inputResponses.accept → confirm=true，成功。
+        let state = r["requestState"].as_str().unwrap().to_string();
+        let second = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"pexus/mode","params":{
+                "target":"creative",
+                "inputResponses":{"confirm_mode":{"action":"accept","content":{"confirm":true}}},
+                "requestState": state
+            }
+        }));
+        assert_eq!(second["result"]["resultType"], "complete", "r={second}");
+        assert_eq!(second["result"]["mode"], "creative");
+        assert_eq!(handler.0.read().as_slice(), &[false, true]);
     }
 
     fn masked_ws_frame(payload: &[u8]) -> Vec<u8> {

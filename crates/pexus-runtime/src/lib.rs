@@ -527,6 +527,12 @@ impl PexusRuntime {
         };
         event.payload["result"] = serde_json::to_value(&result).unwrap_or_default();
         event.payload["duration_ms"] = serde_json::json!(result.duration_ms);
+        // [v0.6.0 High] 账本脱敏：执行已完成（用的是原始参数与原始结果），
+        // 落盘前把 arguments/result 替换为「键名 + 类型 + 12 位短哈希」摘要，
+        // 杜绝密钥、PII、文件内容明文进入不可篡改账本；保留可审计的变更指纹。
+        event.payload["arguments"] =
+            pexus_types::events::ledger_safe_view(&event.payload["arguments"]);
+        event.payload["result"] = pexus_types::events::ledger_safe_view(&event.payload["result"]);
         self.core.commit_event(event)?;
         Ok(result)
     }
@@ -677,6 +683,9 @@ fn resolve_workspace_path(rt: &PexusRuntime, path: &str) -> Result<std::path::Pa
 impl RpcHandler for PexusRuntime {
     fn list_tools(&self, mode: Mode, session: &str) -> Vec<ToolDescriptor> {
         self.core.catalog.visible_tools(session, mode)
+    }
+    fn definitions_hash(&self) -> String {
+        self.core.catalog.current_definition_hash()
     }
     fn call_tool(
         &self,

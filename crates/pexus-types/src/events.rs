@@ -44,6 +44,8 @@ pub enum EventType {
     Halt,
     GuideRefresh,
     PluginUnmount,
+    /// [v0.6.0] 策略/审批/急停拒绝事件（审计必需：拒绝也要留痕）。
+    PolicyDenied,
 }
 
 impl EventType {
@@ -361,6 +363,10 @@ pub fn event_hash(prev_hash: &str, event: &RawEvent) -> String {
 }
 
 /// 校验载荷不含明显敏感字段（key/token/password），用于写入前守卫。
+///
+/// [v0.6.0 High] 两路严格审查发现：原实现只查**键名**，把值当透明容器。
+/// `echo({"text":"sk-live-..."})` 或 `fs.read` 的文件内容因此明文入账，
+/// `ledger/query` 可回读。现增加**值级模式扫描**（即使键名无害），并保留键名检查。
 pub fn assert_no_secrets(payload: &serde_json::Value) -> Result<()> {
     const SENSITIVE: &[&str] = &["api_key", "token", "password", "secret", "authorization"];
     fn walk(v: &serde_json::Value, path: &str) -> Result<()> {
@@ -383,10 +389,111 @@ pub fn assert_no_secrets(payload: &serde_json::Value) -> Result<()> {
                 }
                 Ok(())
             }
+            serde_json::Value::String(s) => {
+                if contains_secret_value(s) {
+                    return Err(PexusError::Contract(format!(
+                        "载荷值疑似密钥/令牌，必须先脱敏: {path}"
+                    )));
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
     walk(payload, "$")
+}
+
+/// 值级敏感模式检测：即使键名无害（如 text/note/cmd），也能识别常见密钥/令牌。
+/// 采用保守策略——宁可误报要求脱敏，也不让明文密钥进入不可篡改账本。
+pub fn contains_secret_value(s: &str) -> bool {
+    // 常见 API Key / token 前缀。
+    const PREFIXES: &[&str] = &[
+        "sk-",
+        "sk_",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "ghr_",
+        "github_pat_",
+        "xoxb-",
+        "xoxp-",
+        "AKIA",
+        "ASIA",
+        "AIza",
+        "sk-ant-",
+        "sk-proj-",
+    ];
+    for p in PREFIXES {
+        if let Some(pos) = s.find(p) {
+            let rest = &s[pos + p.len()..];
+            if rest
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+                .count()
+                >= 16
+            {
+                return true;
+            }
+        }
+    }
+    // Bearer <token> 形式。
+    let lower = s.to_ascii_lowercase();
+    for marker in [
+        "bearer ",
+        "authorization:",
+        "api_key=",
+        "apikey=",
+        "password=",
+        "passwd=",
+    ] {
+        if let Some(pos) = lower.find(marker) {
+            let rest = s[pos + marker.len()..].trim_start();
+            if rest.chars().take_while(|c| !c.is_whitespace()).count() >= 8 {
+                return true;
+            }
+        }
+    }
+    // PEM 私钥块。
+    if s.contains("-----BEGIN ") && s.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    false
+}
+
+/// 生成账本安全的参数摘要：只保留键名、值类型与 12 位短哈希，绝不写入明文值。
+///
+/// [v0.6.0 High] MCP 安全最佳实践：审计日志应避免存原始参数值（可能含密钥/PII）。
+/// 短哈希保留「前后是否变化」的可审计性，同时无法还原原文。
+pub fn ledger_safe_view(value: &serde_json::Value) -> serde_json::Value {
+    fn short_hash(s: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let full = hex::encode(Sha256::digest(s.as_bytes()));
+        full[..12].to_string()
+    }
+    fn scrub(v: &serde_json::Value) -> serde_json::Value {
+        match v {
+            serde_json::Value::Object(map) => {
+                let mut out = serde_json::Map::new();
+                for (k, val) in map {
+                    out.insert(k.clone(), scrub(val));
+                }
+                serde_json::Value::Object(out)
+            }
+            serde_json::Value::Array(arr) => {
+                serde_json::Value::Array(arr.iter().map(scrub).collect())
+            }
+            serde_json::Value::String(s) => serde_json::json!({
+                "type": "string", "sha256_12": short_hash(s), "len": s.len()
+            }),
+            serde_json::Value::Number(n) => {
+                serde_json::json!({"type": "number", "len": n.to_string().len()})
+            }
+            serde_json::Value::Bool(b) => serde_json::json!({"type": "bool"}),
+            serde_json::Value::Null => serde_json::json!({"type": "null"}),
+        }
+    }
+    scrub(value)
 }
 
 /// 事件类型解析（供 CLI / 查询使用）。
@@ -430,6 +537,7 @@ pub fn all_event_types() -> Vec<&'static str> {
         "halt",
         "guide_refresh",
         "plugin_unmount",
+        "policy_denied",
     ]
 }
 
@@ -472,5 +580,57 @@ mod tests {
     fn secret_guard() {
         assert!(assert_no_secrets(&serde_json::json!({"ok": 1})).is_ok());
         assert!(assert_no_secrets(&serde_json::json!({"api_key": "x"})).is_err());
+    }
+
+    /// [v0.6.0 High] 键名无害但值为密钥时也必须被拒绝。
+    #[test]
+    fn secret_guard_scans_values_not_only_keys() {
+        // text/note/cmd 都是无害键名，但值是密钥/令牌。
+        assert!(assert_no_secrets(&serde_json::json!({
+            "text": "sk-live-AbCdEf0123456789XYZ"
+        }))
+        .is_err());
+        assert!(assert_no_secrets(&serde_json::json!({
+            "note": "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9xxxx"
+        }))
+        .is_err());
+        assert!(assert_no_secrets(&serde_json::json!({
+            "cmd": "curl -H 'api_key=abcdefgh12345678'"
+        }))
+        .is_err());
+        assert!(assert_no_secrets(&serde_json::json!({
+            "pem": "-----BEGIN RSA PRIVATE KEY-----MIIE..."
+        }))
+        .is_err());
+        // 普通文本不应误报。
+        assert!(assert_no_secrets(&serde_json::json!({
+            "text": "hello world, 今日天气不错"
+        }))
+        .is_ok());
+    }
+
+    /// [v0.6.0 High] 账本视图不得含明文，且相同输入哈希稳定、不同输入哈希不同。
+    #[test]
+    fn ledger_safe_view_never_leaks_plaintext() {
+        let payload = serde_json::json!({
+            "text": "sk-live-AbCdEf0123456789XYZ",
+            "nested": {"password_text": "topsecret-value-1234"},
+            "arr": ["ghp_abcdefghijklmnop1234", 42]
+        });
+        let safe = ledger_safe_view(&payload);
+        let json = serde_json::to_string(&safe).unwrap();
+        assert!(!json.contains("sk-live"), "明文密钥泄露: {json}");
+        assert!(!json.contains("topsecret"), "明文密码泄露: {json}");
+        assert!(!json.contains("ghp_"), "明文令牌泄露: {json}");
+        // 可审计性：键名保留，哈希稳定。
+        assert_eq!(
+            safe["text"]["sha256_12"],
+            ledger_safe_view(&payload)["text"]["sha256_12"]
+        );
+        let changed = serde_json::json!({"text": "different-value"});
+        assert_ne!(
+            safe["text"]["sha256_12"],
+            ledger_safe_view(&changed)["text"]["sha256_12"]
+        );
     }
 }

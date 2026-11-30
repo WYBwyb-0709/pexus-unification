@@ -192,6 +192,9 @@ impl Core {
     }
 
     /// 工具调用授权（不执行工具）。
+    ///
+    /// [v0.6.0] 拒绝事件也必须入账（MCP 审计最佳实践：记录 denied 结果）。
+    /// 拒绝原因只含策略文案，不含用户参数，故可直接写账。
     pub fn authorize(&self, call: &ToolCall, ctx: &CausationContext) -> Result<Authorization> {
         match self.guard.guard(call, ctx)? {
             GuardOutcome::Allow {
@@ -204,7 +207,26 @@ impl Core {
                 event,
             }),
             GuardOutcome::GuideAutoLoaded(text) => Ok(Authorization::GuideLoaded(text)),
-            GuardOutcome::Deny(reason) => Ok(Authorization::Denied(reason)),
+            GuardOutcome::Deny(reason) => {
+                let mut event = RawEvent::new(
+                    EventType::PolicyDenied,
+                    &call.session,
+                    &ctx.correlation_id,
+                    serde_json::json!({
+                        "outcome": "denied",
+                        "status_code": 403,
+                        "tool": call.name,
+                        "reason": reason,
+                        "caller": ctx.agent_id,
+                    }),
+                );
+                event = event.inherit(ctx).with_mode(call.mode);
+                // 拒绝事件是非高风险审计记录：Ledger 缺失时不影响拒绝本身。
+                if self.guard.ledger.read().is_some() {
+                    self.commit_event(event)?;
+                }
+                Ok(Authorization::Denied(reason))
+            }
         }
     }
 
@@ -280,6 +302,7 @@ impl EventTypeExt for RawEvent {
             EventType::Halt => "halt",
             EventType::GuideRefresh => "guide_refresh",
             EventType::PluginUnmount => "plugin_unmount",
+            EventType::PolicyDenied => "policy_denied",
         }
     }
 }
@@ -319,5 +342,45 @@ mod tests {
         let core = Core::new(cfg()).unwrap();
         let event = RawEvent::new(EventType::OpaqueCall, "s", "c", serde_json::json!({}));
         assert!(core.commit_event(event).is_err());
+    }
+
+    /// [v0.6.0] 拒绝事件必须入账（审计留痕）：急停后的授权拒绝应写入 PolicyDenied。
+    #[test]
+    fn denied_authorization_is_audited() {
+        use pexus_types::tool::ToolCall;
+        struct CountingLedger(
+            Arc<std::sync::atomic::AtomicUsize>,
+            Arc<std::sync::Mutex<Vec<EventType>>>,
+        );
+        impl LedgerWriter for CountingLedger {
+            fn append(&self, event: RawEvent) -> pexus_types::Result<()> {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.1.lock().unwrap().push(event.event_type);
+                Ok(())
+            }
+        }
+        let core = Core::new(cfg()).unwrap();
+        core.init_session("s").unwrap();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let types = Arc::new(std::sync::Mutex::new(Vec::new()));
+        core.set_ledger(Arc::new(CountingLedger(count.clone(), types.clone())));
+        core.halt("test").unwrap(); // halt 自身会写一个 Halt 事件，先记录基线。
+        let baseline = count.load(std::sync::atomic::Ordering::SeqCst);
+        let call = ToolCall {
+            name: "echo".into(),
+            arguments: serde_json::json!({}),
+            session: "s".into(),
+            mode: Mode::Standard,
+            correlation_id: None,
+        };
+        let ctx = CausationContext::root("s", Mode::Standard);
+        let auth = core.authorize(&call, &ctx).unwrap();
+        assert!(matches!(auth, Authorization::Denied(_)));
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            baseline + 1,
+            "一次拒绝应追加恰好一条审计事件"
+        );
+        assert!(types.lock().unwrap().contains(&EventType::PolicyDenied));
     }
 }

@@ -408,3 +408,45 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 - **向后兼容**：`structuredContent`/`_meta`/`resultType` 为新增字段，旧客户端忽略即可；消息签名格式仍为 v1（channel 不签名）；`initialize` 版本协商回显客户端声明值。
 
 **验收**：`scripts/verify.sh` 全绿（fmt、workspace 全量测试、WASM 24,900B、Lean 20 jobs、GUI/移动端门禁）；bridge 17/17、ledger 14/14、unifychat 25/25、mesh 单元+e2e 全绿。
+
+---
+
+## 18.23 v0.6.0：工具投毒/审计加固 + MRTR 多轮交互 + 三路审查
+
+本轮第二轮联网调研 MCP `2026-07-28` 的 **Elicitation/MRTR（InputRequiredResult）**、**工具定义漂移（rug pull / tool poisoning）**、**OAuth 2.1 audience binding / 无 token passthrough**、**OWASP Agentic 2026 excessive agency（限流/成本）**、**审计日志字段规范**，并并行三路严格审查（协议/鉴权/限流、工具目录/审计账本、前端/CLI/HITL），按 TDD 逐项修复。
+
+### 调研结论（规范/最佳实践 → 落地）
+
+| 规范/实践 | 要求 | 落地 |
+| --- | --- | --- |
+| MRTR（多轮请求） | 需要用户输入时 `tools/call` 返回 `resultType:input_required` + `inputRequests`(elicitation/create) + 可选 `requestState`；客户端带 `inputResponses` 重试，id 不同；`requestState` 不可作认证 | `pexus/mode` 进入高权限模式缺确认时返回 MRTR 响应，重试带 `inputResponses` 即确认；`requestState` opaque 回显、服务端仍以会话真实模式为准 |
+| Elicitation 安全 | 敏感输入禁止 form mode、必须 URL mode | 本网关不收集密码/令牌输入（仅布尔确认），form mode 合规 |
+| 工具定义漂移 | 客户端须检测工具 schema 在会话间是否被静默替换（rug pull）；annotations 不可信 | `CapabilitySnapshot` 增加 `definition_hash`；`tools/list` 暴露 `definitionsHash`、`listChanged:true`；guard 调用前 `verify_definitions`，漂移即拒绝并要求显式刷新 |
+| 自声明注解不可信 | `read_only` 等自声明不能作安全决策依据 | `SideEffect::stricter()`：副作用取 catalog 真实声明与 registry 自声明的严格者，杜绝降级绕过审批/账本 |
+| 审计日志字段 | 记录 outcome/status/caller；**不得存原始参数值**（密钥/PII） | 拒绝事件入账（新增 `PolicyDenied`，含 outcome/status_code/caller）；账本落盘前 `ledger_safe_view` 把 arguments/result 替换为键名+类型+12 位短哈希 |
+| 值级脱敏 | 键名无害的值也可能是密钥 | `assert_no_secrets` 增加值级模式扫描（sk-/ghp_/Bearer/PEM 等），原始实参在执行前检测 |
+| 审计留痕 | 拒绝也要留痕 | `Core::authorize` 的 Deny 分支写 `PolicyDenied` 事件 |
+
+### 三路审查修复（真实缺陷）
+
+| 级别 | 缺陷 | 修复 | 验证 |
+| --- | --- | --- | --- |
+| High | 账本把 `arguments`（含密钥值）与 `result`（含 fs.read 文件内容）明文落盘，`assert_no_secrets` 只查键名 | 值级扫描 + 落盘前 `ledger_safe_view` 哈希摘要 | `secret_guard_scans_values_not_only_keys` / `ledger_safe_view_never_leaks_plaintext` |
+| High | genome 自声明 `read_only:true` + 空权限即可执行写/外联，跳过审批与高风险账本 | `SideEffect::stricter()` 取权威严格者 | `self_declared_read_only_cannot_downgrade_side_effect` |
+| High | 工具定义无完整性基线，会话间静默替换 schema/description 客户端无感（rug pull） | 定义哈希基线 + 调用前校验 + tools/list 暴露 | `definition_drift_is_detected` |
+| High | GUI 副作用工具零确认即执行 | `callTool` 对 write/external/irreversible 弹结构化确认（工具名+副作用+参数摘要） | JS 语法门禁 + 逻辑审查 |
+| Medium | GUI 模式切换先改本地、rpc 不检查 isError，确认失败仍显示已切换 | 改为先 rpc 确认成功再同步本地，失败回滚并提示 | JS 语法门禁 + 逻辑审查 |
+| Medium | SSH 私钥 `std::fs::write` 用默认 umask 0644，窗口期同机用户可读 | `create_new` + `0600` + `sync_all` | remote 单测 |
+| Medium | CLI `--key` 明文进 argv（shell 历史 / ps 可见） | 帮助文案改为不推荐 + 运行时 stderr 警告引导 `--stdin` | cli 单测 |
+| Medium | 拒绝授权无审计、`PolicyDenied` 事件缺失 | `Core::authorize` Deny 分支写账（outcome/status/caller） | `denied_authorization_is_audited` |
+| Medium | MRTR 契约缺失，确认仅靠客户端自带布尔 | `pexus/mode` 支持 `input_required` + `inputResponses` 重试 | `mode_confirm_uses_mrtr_input_required` |
+
+### 边界与未采纳项
+
+- **请求限流 / 成本预算（OWASP excessive agency）**：Bridge 已有连接数上限(64)、头 8KB / body 1MB / WS 帧 1MB、读超时、急停；本轮未加令牌桶——误伤风险高且默认部署为 loopback 单用户，收益有限。列为后续纵深防御项。
+- **OAuth 2.1 audience binding / RFC 8707 resource indicator**：本网关为本地 stdio/loopback + token header 模型，无 HTTP 远程 OAuth 授权服务器；无 token passthrough（审查确认无 query-string token、无转发）。远程 OAuth 属独立部署形态，本轮不引入。
+- **P2P 握手私钥挑战 / Nostr Schnorr/x-only / 账本批量 fsync**：沿用 v0.3~v0.5 边界说明。
+- **完整 Elicitation URL mode**：本网关仅收集布尔确认（无密码/令牌采集），form mode 合规，不引入 URL mode 审批流。
+- **向后兼容**：MRTR 响应保留原 `content`/`error`/`isError`，旧客户端忽略新字段即可；`ledger_safe_view` 只改变落盘表示，不影响工具返回值；`PolicyDenied` 为新增事件类型（追加，非重命名）。
+
+**验收**：`scripts/verify.sh` 全绿（fmt、workspace 全量测试、WASM、Lean、GUI/移动端门禁）；bridge 18/18、core 34/34、types 31/31、runtime 25/25、unifychat 25/25、ledger 14/14、mesh 单元+e2e 全绿；发布前密钥扫描无泄露。

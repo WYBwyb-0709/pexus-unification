@@ -15,6 +15,37 @@ pub enum SideEffect {
     Irreversible,
 }
 
+impl SideEffect {
+    /// 严重度序号：用于取「更严格」的副作用声明。
+    fn rank(self) -> u8 {
+        match self {
+            SideEffect::None => 0,
+            SideEffect::Read => 1,
+            SideEffect::Write => 2,
+            SideEffect::External => 3,
+            SideEffect::Irreversible => 4,
+        }
+    }
+
+    /// [v0.6.0 High] 取两个声明中更严格者。
+    ///
+    /// 自声明（genome 的 `read_only`）不可作为安全决策依据：恶意插件可声明
+    /// `read_only:true` 把副作用降级为 Read，从而跳过审批与高风险账本强制点。
+    /// Host 侧以「catalog 真实副作用」与「registry 声明」取严格者，杜绝降级。
+    pub fn stricter(self, other: SideEffect) -> SideEffect {
+        if self.rank() >= other.rank() {
+            self
+        } else {
+            other
+        }
+    }
+
+    /// 是否为有副作用（写/外部/不可逆）。
+    pub fn is_mutating(self) -> bool {
+        self.rank() >= SideEffect::Write.rank()
+    }
+}
+
 /// 可逆性分类。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

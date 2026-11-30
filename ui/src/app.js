@@ -167,8 +167,29 @@
   }
 
   // ---------- 调用控制台 ----------
+  /// [v0.6.0 High] 副作用工具调用前必须人工确认（MCP human-in-the-loop）。
+  /// 展示工具名、服务端声明的副作用、参数摘要；参数摘要截断以防控制台回显密钥。
+  function toolSideEffect(name) {
+    const tool = state.tools.find((x) => x.name === name);
+    return String((tool && tool.side_effect) || '').toLowerCase();
+  }
+
+  function argsDigest(args) {
+    let s = typeof args === 'string' ? args : JSON.stringify(args || {});
+    if (s && s.length > 160) s = s.slice(0, 160) + '…';
+    return s || '{}';
+  }
+
   async function callTool(name, args) {
     if (!name) { toast(t('field.error'), 'error'); return; }
+    // 写/外部/不可逆副作用需显式确认；「不可信注解仅作参考」——这里确认是防御性
+    // 默认：即便服务端把破坏性工具错标为只读，用户仍看到真实工具名与参数。
+    const effect = toolSideEffect(name);
+    const mutating = /write|external|irreversible/.test(effect);
+    if (mutating) {
+      const ok = window.confirm(t('confirm.tool.title') + '\n\n' + t('confirm.tool.body', name, effect || 'write', argsDigest(args)));
+      if (!ok) { toast(t('confirm.cancelled'), 'warn'); return; }
+    }
     setStatus(t('status.calling'));
     const result = await rpc('tools/call', { name, arguments: args });
     const out = $('call-result');
@@ -441,7 +462,21 @@
   }
 
   // ---------- 模式 / 快捷键 ----------
-  function setMode(mode) {
+  async function setMode(mode) {
+    // [v0.6.0 Medium] 先与后端确认再改本地状态：避免 Creative/Benchmark
+    // 需要 confirm 却被拒绝时，UI 仍显示「已切换」的状态欺骗。
+    const needsConfirm = mode === 'creative' || mode === 'benchmark';
+    if (needsConfirm && !window.confirm(t('confirm.mode.body', mode))) {
+      setStatus(t('status.mode.failed'), 'warn');
+      return;
+    }
+    const result = await rpc('pexus/mode', { target: mode, confirm: needsConfirm });
+    if (result === null || result.isError) {
+      // 后端不可用或确认被拒：保持原有模式，不更新 UI。
+      setStatus(result && result.isError ? t('status.mode.failed') : t('error.backend'), 'warn');
+      return;
+    }
+    // 后端已确认，现在同步本地状态。
     state.mode = mode;
     document.documentElement.dataset.mode = mode;
     document.querySelectorAll('.mode-btn').forEach((b) => {
@@ -450,7 +485,6 @@
     if (window.PexusMotion) window.PexusMotion.setMode(mode);
     setStatus(t('status.mode', mode));
     refreshTools();
-    rpc('pexus/mode', { target: mode });
   }
 
   function bindShortcuts() {

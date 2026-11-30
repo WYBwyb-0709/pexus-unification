@@ -113,6 +113,24 @@ impl RusshTransport {
             std::process::id(),
             pexus_types::new_id()
         ));
+        // [v0.6.0 Medium] 私钥绝不能以默认 umask(0644) 落盘：
+        // 窗口期内同机其他用户可读走明文私钥。用 create_new + 0600 独占创建。
+        use std::io::Write;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| PexusError::Io(format!("创建临时私钥失败: {e}")))?;
+            f.write_all(pem.as_bytes())
+                .map_err(|e| PexusError::Io(format!("写入临时私钥失败: {e}")))?;
+            f.sync_all()
+                .map_err(|e| PexusError::Io(format!("私钥 fsync 失败: {e}")))?;
+        }
+        #[cfg(not(unix))]
         std::fs::write(&path, pem.as_bytes())
             .map_err(|e| PexusError::Io(format!("写入临时私钥失败: {e}")))?;
         let key = load_secret_key(&path, None)
