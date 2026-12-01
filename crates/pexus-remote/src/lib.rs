@@ -15,6 +15,42 @@ use pexus_types::events::{CausationContext, EventType, RawEvent};
 use pexus_types::external::{RemoteExecResult, RemoteTarget, SyncDirection};
 use pexus_types::{new_id, PexusError, Result};
 
+/// [v0.13.0 High] 递归检查 JSON 树是否含密钥材料：敏感键名（不区分大小写）
+/// 或常见密钥值模式。keys 与 values 都查，数组递归，深度上限 64 防栈溢出。
+fn contains_secret_material(value: &serde_json::Value) -> bool {
+    fn walk(v: &serde_json::Value, depth: usize) -> bool {
+        if depth > 64 {
+            return true; // fail-closed：异常深结构一律拒绝
+        }
+        match v {
+            serde_json::Value::Object(map) => map.iter().any(|(k, child)| {
+                let lk = k.to_ascii_lowercase();
+                [
+                    "secret",
+                    "api_key",
+                    "apikey",
+                    "password",
+                    "token",
+                    "credential",
+                    "private_key",
+                ]
+                .iter()
+                .any(|m| lk.contains(m))
+                    || walk(child, depth + 1)
+            }),
+            serde_json::Value::Array(items) => items.iter().any(|x| walk(x, depth + 1)),
+            serde_json::Value::String(s) => {
+                let lower = s.to_ascii_lowercase();
+                ["sk-", "sk_", "api_key=", "token=", "password=", "bearer "]
+                    .iter()
+                    .any(|m| lower.contains(m))
+            }
+            _ => false,
+        }
+    }
+    walk(value, 0)
+}
+
 /// SSH 传输接口。
 pub trait SshTransport: Send + Sync {
     fn connect(&self, target: &RemoteTarget) -> Result<()>;
@@ -204,6 +240,19 @@ impl RemoteManager {
         if !target.command_allowed(command) {
             return Err(PexusError::Permission("命令不在白名单".into()));
         }
+        // [v0.13.0 Critical] cwd 会被裸拼进 `cd {cwd} && {command}`，
+        // 必须拒绝 shell 元字符（否则 `/tmp; id #` 可绕过命令白名单）。
+        if let Some(cwd) = cwd {
+            const SHELL_META: &[u8] = b";|&$<>`\"'\n\r\t\\ ";
+            if cwd
+                .bytes()
+                .any(|b| SHELL_META.contains(&b) || b.is_ascii_control())
+            {
+                return Err(PexusError::Permission(
+                    "工作目录含 shell 元字符，已拒绝".into(),
+                ));
+            }
+        }
         if command.trim_start().starts_with("sudo") {
             return Err(PexusError::Permission("默认禁止 sudo".into()));
         }
@@ -273,7 +322,9 @@ impl RemoteManager {
         view: &serde_json::Value,
         ctx: &CausationContext,
     ) -> Result<()> {
-        if view.get("secrets").is_some() {
+        // [v0.13.0 High] 递归扫描整棵 JSON 树：旧版只查顶层 secrets，
+        // `{"a":{"secrets":"sk-live"}}` 会把密钥原文写到远端。
+        if contains_secret_material(view) {
             return Err(PexusError::Contract("禁止同步含密钥的原始账本".into()));
         }
         let target = self.target(target_id)?;
@@ -403,6 +454,49 @@ mod tests {
         let ctx = CausationContext::default();
         assert!(m.exec("dev-box", "rm -rf /", None, 1000, &ctx).is_err());
         assert!(m.exec("dev-box", "sudo git", None, 1000, &ctx).is_err());
+    }
+
+    /// [v0.13.0 High] sync 只查顶层 `secrets`：嵌套对象里的密钥原文会被
+    /// 写到远端。必须对整棵 JSON 树递归扫描敏感键名与值模式。
+    #[test]
+    fn sync_rejects_nested_secret_keys() {
+        let m = RemoteManager::new(Arc::new(MockTransport)).with_approver(Arc::new(ApproveAll));
+        m.add_target(target()).unwrap();
+        let ctx = CausationContext::default();
+        let nested = serde_json::json!({"a": {"secrets": "sk-live-xxx"}});
+        assert!(m
+            .sync("dev-box", SyncDirection::Push, &nested, &ctx)
+            .is_err());
+        let deep = serde_json::json!({"events": [{"api_key": "xyz"}]});
+        assert!(m.sync("dev-box", SyncDirection::Push, &deep, &ctx).is_err());
+        // 正常视图放行。
+        assert!(m
+            .sync(
+                "dev-box",
+                SyncDirection::Push,
+                &serde_json::json!({"events": []}),
+                &ctx
+            )
+            .is_ok());
+    }
+
+    /// [v0.13.0 Critical] exec 首 token 白名单 + cwd 裸拼 shell → 注入：
+    /// `exec("dev-box", "git status", Some("/tmp; id #"))` 会执行 id。
+    /// 命令与 cwd 均须拒绝 shell 元字符。
+    #[test]
+    fn exec_rejects_shell_metacharacters_in_command_and_cwd() {
+        let m = RemoteManager::new(Arc::new(MockTransport)).with_approver(Arc::new(ApproveAll));
+        m.add_target(target()).unwrap();
+        let ctx = CausationContext::default();
+        assert!(m
+            .exec("dev-box", "git status; id", None, 1000, &ctx)
+            .is_err());
+        assert!(m
+            .exec("dev-box", "git status", Some("/tmp; id #"), 1000, &ctx)
+            .is_err());
+        assert!(m
+            .exec("dev-box", "git status", Some("/home/me/work"), 1000, &ctx)
+            .is_ok());
     }
 
     #[test]

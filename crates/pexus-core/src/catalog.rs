@@ -240,6 +240,13 @@ impl ToolCatalog {
         }
     }
 
+    /// [v0.13.0 High] 彻底移除会话状态：shrink 只清展开集，sessions/snapshots
+    /// 表项永不删除，频繁 init/close 会无界增长（快照含全量工具名）。
+    pub fn remove_session(&self, session: &str) {
+        self.sessions.write().remove(session);
+        self.snapshots.write().remove(session);
+    }
+
     /// 当前会话可见工具集。
     pub fn visible_tools(&self, session: &str, mode: Mode) -> Vec<ToolDescriptor> {
         let tools = self.tools.read();
@@ -455,6 +462,26 @@ mod tests {
         let c = ToolCatalog::new();
         c.rebuild(vec![tool("git", false, true)]);
         assert!(c.verify_definitions("never-init").is_ok());
+    }
+
+    /// [v0.13.0 High] close_session 只 shrink，不删 sessions/snapshots：
+    /// 频繁 init/close 会话时两表无界增长（每快照含全量工具名）。
+    #[test]
+    fn remove_session_clears_all_session_state() {
+        let c = ToolCatalog::new();
+        c.rebuild(vec![tool("git", false, true), tool("write", false, false)]);
+        for i in 0..100 {
+            let s = format!("s{i}");
+            c.init_session(&s, 1);
+            c.enable(&s, Mode::Ptc, "git").unwrap();
+        }
+        c.remove_session("s0");
+        c.remove_session("s99");
+        assert!(c.sessions.read().keys().all(|k| k.as_str() != "s0"));
+        assert!(c.snapshots.read().keys().all(|k| k.as_str() != "s99"));
+        // 已清理会话重新 init 仍可用。
+        c.init_session("s0", 2);
+        assert!(c.sessions.read().contains_key("s0"));
     }
 
     #[test]

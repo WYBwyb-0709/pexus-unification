@@ -110,6 +110,12 @@ fn redact(text: &str) -> String {
             "api_key\":",
             "token=",
             "password=",
+            // [v0.13.0 Medium] JSON 键名形式：marker 在 key 而非 value。
+            "\"token\":",
+            "\"secret\":",
+            "\"apikey\":",
+            "\"credential\":",
+            "\"private_key\":",
         ] {
             if let Some(pos) = rest.find(marker) {
                 let end = pos + marker.len();
@@ -931,6 +937,15 @@ mod tests {
         assert!(!redacted.contains("sk_abcdef123456"));
         assert!(!redacted.contains("xyz"));
         assert!(redacted.contains("[REDACTED]"));
+    }
+
+    /// [v0.13.0 Medium] JSON 对象的 `"token":` / `"secret":` 键名形式
+    /// （marker 在键名而非值）此前未覆盖，明文会进入日志。
+    #[test]
+    fn json_key_style_tokens_are_redacted() {
+        assert!(!redact(r#"{"error":{"token":"secret12345"}}"#).contains("secret12345"));
+        assert!(!redact(r#"{"secret":"hunter2value"}"#).contains("hunter2value"));
+        assert!(!redact(r#"{"apikey":"keyvalue123"}"#).contains("keyvalue123"));
     }
 
     /// Agnes 等网关使用 `sk-` 前缀（连字符），旧版只识别 `sk_`，会把 key 原文写进日志。

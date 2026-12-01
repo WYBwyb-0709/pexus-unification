@@ -677,3 +677,52 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 - **tasks 扩展（SEP-2663）**：subagents 已用自有句柄模型，迁移收益低。
 
 **验收**：clippy 除既有 pty.c 环境警告外无新告警；`cargo fmt` 通过；密钥扫描通过；commit + tag v0.12.0 + GitHub Release。
+
+## §18.30 v0.13.0 — 三路并行审查：SSH 命令注入 / 跨主机 key / 递归脱敏 / 有界化
+
+### 审查方式
+
+用户授权最多 3 个 subagent，并行三路独立深审（协议层 / 安全边界 / 并发状态机），
+主会话逐条核实（subagent 报告仅代表意图，需读代码验证），TDD 先红后绿。
+外部调研：OWASP ASI 2026 / CSA MCP Security / agentic-security review guide —
+确认「工具结果不可信」「schema 完整性」「权限最小化」「有界化」为共识防御方向。
+
+### 核实后确认并修复（11 项）
+
+| 严重性 | 问题 | 修复 |
+|---|---|---|
+| **Critical** | `RemoteTarget::command_allowed` 只比首 token：`git status; id` 绕过白名单 | 拒绝 shell 元字符/换行/控制符（fail-closed） |
+| **Critical** | `exec` 的 cwd 裸拼 `cd {cwd} && {command}`：`/tmp; id #` 注入 | cwd 同拒绝元字符 |
+| High | `sync` 只查顶层 `secrets`：嵌套 `{"a":{"secrets":...}}` 原文写远端 | 递归扫描整棵 JSON（键名+值模式，深度 64 上限） |
+| High | known_hosts 忽略 hosts 列：任一已登记 key 可用于另一主机（DNS 劫持 MITM） | 按目标 host 匹配，支持别名/端口/通配符，hashed 条目 fail-closed |
+| High | `tools/call` Err 分支直回显 `e.to_string()`，绕过 v0.10 围栏/清洗/截断 | Err 复用 Ok 出口：sanitize + truncate + fence |
+| Medium | `initialize` 的 `params.protocolVersion` 回显任意版本，与 `_meta` 的 -32022 校验双轨 | 统一校验，不支持版本返回 -32022 |
+| High | `LedgerWriter::append` → `append_inner` 不调 `enforce_retention`：内存索引无界 | 追加后执行留存策略 |
+| High | `close_session` 只 shrink，sessions/snapshots 表项永不删 | 新增 `remove_session` 彻底清理 |
+| High | mesh inbox/pending 无容量上限：内存与 inbox.json 无限增长 | `MAX_MESSAGES=10_000`，FIFO 淘汰 |
+| High | subagent 终态 handle（含 result）永不回收 | `MAX_TERMINAL_HANDLES=1000`，按创建时间淘汰终态，运行中不淘汰 |
+| Medium | `redact` 缺 `"token":` / `"secret":` 等 JSON 键名 marker | 补 5 类键名 marker（与 v0.11 敏感 key 逻辑呼应） |
+
+### 核实后未采纳（附理由）
+
+- **MRTR `confirm_mode` 直接 accept 绕过**：`requestState` 是 opaque 回显、不是认证依据（v0.6 已明确）；
+  高权限模式确认由 `handler.set_mode(session, t, confirm)` 的服务端会话状态决定，
+  且 `confirm=true` 是调用方显式声明（本地桥接无远程认证边界），无需绑定 state。
+- **session 参数伪造读他人账本**：本地单用户运行时，session 是逻辑隔离而非认证边界；
+  网络入口（HTTP/WS）由 loopback 绑定 + 调用方进程信任模型约束。
+- **file_read 路径穿越**：SFTP 需服务端 realpath 才能安全规范化（本地 symlink 无法判定），
+  误伤合法符号链接风险高于收益；file_write 已有审批。
+- **FileLock stale 判定非原子**：改用 flock 需引入 libc 依赖，当前单进程 + 5s 租约 + 重读链尾
+  已覆盖主要场景，列为后续。
+- **initialize 回显请求版本**：已在本次统一为 -32022 校验。
+
+### 测试与验收
+
+- 新增 11 个回归测试：命令元字符拒绝（types）、exec cwd 注入（remote）、嵌套密钥拒绝（remote）、
+  host key 主机绑定（russh_transport）、Err 围栏（bridge）、initialize 版本（bridge）、
+  会话清理（core）、writer 留存（ledger）、inbox 有界（mesh）、终态 handle 有界（subagent）、
+  JSON 键名脱敏（model）。
+- 全 workspace **260 个测试 0 失败**（v0.12: 249 → +11）；`verify.sh` 全部通过（含 Lean/WASM 门禁）。
+- stdio 端到端 **11/11**、HTTP 端到端 **16/16**。
+
+**发布**：commit + tag v0.13.0 + GitHub Release。

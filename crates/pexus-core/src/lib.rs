@@ -154,7 +154,8 @@ impl Core {
     }
 
     pub fn close_session(&self, session: &str) {
-        self.catalog.shrink(session);
+        // [v0.13.0] 彻底清理会话目录/快照表，避免长生命周期无界增长。
+        self.catalog.remove_session(session);
         self.horizon.remove_session(session);
     }
 

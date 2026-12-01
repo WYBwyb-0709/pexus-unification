@@ -11,6 +11,11 @@ use pexus_types::agent::{Budget, Isolation, SubagentHandle, SubagentSpec, Subage
 use pexus_types::events::{CausationContext, EventType, RawEvent};
 use pexus_types::{new_id, now_rfc3339, Permission, PexusError, Result};
 
+/// [v0.13.0 High] 终态 handle 数量上限：完成的 subagent 记录（含 result）
+/// 此前永不回收，长时间运行会无界增长。超限淘汰最早创建的终态记录，
+/// 运行中/Spawning 的 handle 永不淘汰。
+const MAX_TERMINAL_HANDLES: usize = 1000;
+
 /// 子 agent 执行器。Runtime 可替换为真实模型调用；默认是本地回显。
 pub trait SubagentExecutor: Send + Sync {
     fn execute(&self, spec: &SubagentSpec, ctx: &CausationContext) -> Result<serde_json::Value>;
@@ -149,6 +154,22 @@ impl SubagentManager {
                 )));
             }
             handles.insert(id.clone(), handle.clone());
+            // [v0.13.0] 终态记录有界化：按 created_at_ms 淘汰最早的终态 handle，
+            // 保证 list() 不会随运行时间线性增长。运行中记录永不淘汰。
+            if handles.len() > MAX_TERMINAL_HANDLES {
+                let overflow = handles.len() - MAX_TERMINAL_HANDLES;
+                let mut terminal: Vec<(i64, String)> = handles
+                    .iter()
+                    .filter(|(_, h)| {
+                        !matches!(h.state, SubagentState::Spawning | SubagentState::Running)
+                    })
+                    .map(|(k, h)| (h.created_at_ms, k.clone()))
+                    .collect();
+                terminal.sort_unstable();
+                for (_, key) in terminal.into_iter().take(overflow) {
+                    handles.remove(&key);
+                }
+            }
         }
         self.emit(
             EventType::SubagentSpawn,
@@ -328,6 +349,21 @@ mod tests {
         assert_eq!(h.state, SubagentState::Completed);
         assert!(h.result.is_some());
         assert_eq!(m.list().len(), 1);
+    }
+
+    /// [v0.13.0 High] 终态 handle 永不回收：循环 spawn 完成上万次后
+    /// handles 表线性增长（每个含 result）。必须有终态数量上限。
+    #[test]
+    fn terminal_handles_are_bounded() {
+        let m = SubagentManager::new(ManagerConfig::default());
+        let ctx = CausationContext::root("s", Mode::Standard);
+        for _ in 0..(MAX_TERMINAL_HANDLES + 20) {
+            m.spawn(spec(), &ctx, &[]).unwrap();
+        }
+        assert!(
+            m.list().len() <= MAX_TERMINAL_HANDLES,
+            "终态 handle 表必须有上限"
+        );
     }
 
     #[test]

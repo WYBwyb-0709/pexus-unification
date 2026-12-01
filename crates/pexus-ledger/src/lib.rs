@@ -532,7 +532,11 @@ impl Ledger {
         state.last_hash = event.hash.clone();
         Self::index_event(&mut state, &event);
         state.events.push(event);
+        drop(state);
         drop(_lock);
+        // [v0.13.0 High] LedgerWriter::append 路径此前不执行留存策略，
+        // 内存索引/节点无界增长（append_event 路径已有）。
+        self.enforce_retention()?;
         Ok(())
     }
 }
@@ -543,6 +547,34 @@ mod tests {
 
     fn tmp() -> PathBuf {
         std::env::temp_dir().join(format!("px-ledger-{}", new_id()))
+    }
+
+    /// [v0.13.0 High] LedgerWriter::append → append_inner 不调 enforce_retention：
+    /// 通过 guard 写入的事件让内存索引无限增长（append_event 路径有留存）。
+    #[test]
+    fn ledger_writer_append_enforces_retention() {
+        let root = tmp();
+        let ledger = Ledger::open(&root).unwrap();
+        ledger.set_retention(RetentionPolicy {
+            max_events: 10,
+            ..RetentionPolicy::default()
+        });
+        let writer: Arc<dyn LedgerWriter> = ledger.clone();
+        for i in 0..100 {
+            let mut e = RawEvent::new(
+                EventType::ToolCall,
+                "s1",
+                format!("corr{i}"),
+                serde_json::json!({"tool": "writer-tool", "i": i}),
+            );
+            e.ts_ms = 1_700_000_000_000 + i as i64;
+            writer.append(e).unwrap();
+        }
+        assert!(
+            ledger.stats()["events"].as_u64().unwrap() <= 10,
+            "LedgerWriter 路径必须执行留存策略"
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

@@ -294,10 +294,22 @@ impl<H: RpcHandler + 'static> Bridge<H> {
         // 附 supportedVersions 供客户端重试；server/discover 例外——它本身就是
         // 版本探测入口（stdio 向后兼容探测），任何声明都放行。
         if method != "server/discover" {
-            let declared = meta
-                .as_ref()
-                .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
-                .and_then(|v| v.as_str());
+            // [v0.13.0] initialize 的 params.protocolVersion 也纳入校验，
+            // 消除「_meta 校验但 params 回显任意版本」的双轨。
+            let declared = if method == "initialize" {
+                params
+                    .get("protocolVersion")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| {
+                        meta.as_ref()
+                            .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+                            .and_then(|v| v.as_str())
+                    })
+            } else {
+                meta.as_ref()
+                    .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+                    .and_then(|v| v.as_str())
+            };
             if let Some(v) = declared {
                 if v != PROTOCOL_VERSION {
                     return serde_json::json!({
@@ -501,13 +513,24 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                         }
                         out
                     }
-                    Err(e) => serde_json::json!({
-                        "content": [{"type": "text", "text": e.to_string()}],
-                        "structuredContent": {},
-                        "isError": true,
-                        "error": actionable_error("TOOL_ERROR", &e.to_string(), name),
-                        "correlation_id": correlation,
-                    }),
+                    Err(e) => {
+                        // [v0.13.0 High] Err 文本同样是不可信数据：错误内容可能来自
+                        // 工具/远端回显，必须走与 Ok 分支相同的清洗+围栏+截断。
+                        let raw = e.to_string();
+                        let clean = pexus_types::sanitize_tool_text(&raw);
+                        let fenced = pexus_types::fence_untrusted(
+                            &truncate_tool_text(&clean.text),
+                            clean.stripped,
+                        );
+                        serde_json::json!({
+                            "resultType": "complete",
+                            "content": [{"type": "text", "text": fenced}],
+                            "structuredContent": {},
+                            "isError": true,
+                            "error": actionable_error("TOOL_ERROR", &raw, name),
+                            "correlation_id": correlation,
+                        })
+                    }
                 }
             }
             "subagents/list" => {
@@ -2284,6 +2307,32 @@ mod tests {
                 .len(),
             MAX_TOOL_OUTPUT_BYTES + 4096
         );
+    }
+
+    /// [v0.13.0 High] tools/call 的 Err 分支直回显 e.to_string()，绕过 v0.10
+    /// 的不可信数据围栏/清洗/截断；错误文本可能含工具/远端回显的指令注入。
+    #[test]
+    fn tools_call_error_text_is_sanitized_and_bounded() {
+        let b = Bridge::new(Arc::new(FailingHandler), None);
+        let r = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"git","arguments":{}}
+        }));
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("UNTRUSTED_TOOL_DATA_BEGIN"), "r={r}");
+        assert_eq!(r["result"]["resultType"], "complete");
+    }
+
+    /// [v0.13.0 Medium] initialize 的 params.protocolVersion 回显任意版本，
+    /// 与 _meta 的 -32022 校验双轨；统一为不支持版本返回 -32022。
+    #[test]
+    fn initialize_rejects_unsupported_protocol_version() {
+        let b = Bridge::new(Arc::new(MockHandler), None);
+        let r = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"initialize",
+            "params":{"protocolVersion":"2025-06-18"}
+        }));
+        assert_eq!(r["error"]["code"], -32022, "r={r}");
     }
 
     /// [v0.12.0] 每个结果 _meta 携带 serverInfo（SHOULD，供网关/审计识别来源）。

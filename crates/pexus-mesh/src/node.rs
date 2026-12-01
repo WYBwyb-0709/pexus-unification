@@ -61,6 +61,10 @@ impl Default for MeshConfig {
     }
 }
 
+/// [v0.13.0 High] 收件箱容量上限：超限淘汰最旧消息（FIFO）。
+/// 防止持续收消息导致内存与 inbox.json 无界增长。
+const MAX_MESSAGES: usize = 10_000;
+
 /// 统一消息节点。
 pub struct MeshNode {
     identity: Arc<Identity>,
@@ -363,7 +367,14 @@ impl MeshNode {
 
     /// 入离线队列并立即落盘，防止进程重启丢失。
     fn enqueue_pending(&self, msg: MeshMessage) {
-        self.pending.write().push_back(msg);
+        let mut pending = self.pending.write();
+        pending.push_back(msg);
+        // [v0.13.0] 离线队列有界：超限丢弃最旧待发消息（新消息优先）。
+        let excess = pending.len().saturating_sub(MAX_MESSAGES);
+        if excess > 0 {
+            pending.drain(0..excess);
+        }
+        drop(pending);
         self.persist();
     }
 
@@ -372,7 +383,14 @@ impl MeshNode {
         let mut stored = msg.clone();
         stored.body = plaintext.to_string();
         stored.encrypted = false;
-        self.inbox.write().push(stored);
+        {
+            let mut inbox = self.inbox.write();
+            inbox.push(stored);
+            let excess = inbox.len().saturating_sub(MAX_MESSAGES);
+            if excess > 0 {
+                inbox.drain(0..excess);
+            }
+        }
         let mut convs = self.conversations.write();
         if let Some(c) = convs.iter_mut().find(|c| c.peer == msg.to) {
             c.last_ts = msg.ts;
@@ -435,6 +453,11 @@ impl MeshNode {
         stored.body = plaintext;
         stored.encrypted = false;
         inbox.push(stored);
+        // [v0.13.0] 有界化：超限淘汰最旧消息，保持最近 MAX_MESSAGES 条。
+        let excess = inbox.len().saturating_sub(MAX_MESSAGES);
+        if excess > 0 {
+            inbox.drain(0..excess);
+        }
         drop(inbox);
         self.persist();
         Ok(())
@@ -566,6 +589,23 @@ mod tests {
         assert!(is_fresh(now - 60_000, now));
         assert!(!is_fresh(now - MAX_MSG_SKEW_MS - 1, now));
         assert!(!is_fresh(now + MAX_MSG_SKEW_MS + 1, now));
+    }
+
+    /// [v0.13.0 High] inbox 无容量上限：持续收消息会让内存与 inbox.json 无限增长。
+    #[tokio::test]
+    async fn inbox_is_bounded() {
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let node_b = MeshNode::new(b, MeshConfig::default());
+        let sender = MeshNode::new(a, MeshConfig::default());
+        for i in 0..(MAX_MESSAGES + 10) {
+            let msg = sender.compose(&node_b.npub(), &format!("msg-{i}")).unwrap();
+            node_b.receive(msg).unwrap();
+        }
+        assert!(
+            node_b.messages(None).len() <= MAX_MESSAGES,
+            "收件箱必须有容量上限"
+        );
     }
 
     #[tokio::test]

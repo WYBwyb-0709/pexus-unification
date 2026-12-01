@@ -321,8 +321,19 @@ impl RemoteTarget {
         Ok(())
     }
 
-    /// 命令白名单校验：只比较命令名，参数由上层解析。
+    /// 命令白名单校验。[v0.13.0 Critical] 旧版只比首 token，
+    /// `git status; id` 首 token 仍是 git，shell 却会执行 id——白名单形同虚设。
+    /// 现在：① 拒绝 shell 元字符与换行/控制符（fail-closed）；
+    /// ② 仍校验首 token 在白名单内。
     pub fn command_allowed(&self, command: &str) -> bool {
+        // shell 元字符：命令分隔、重定向、管道、替换、引用逃逸、换行、控制符。
+        const SHELL_META: &[u8] = b";|&$<>`\"'\n\r\t\\";
+        if command
+            .bytes()
+            .any(|b| SHELL_META.contains(&b) || b.is_ascii_control())
+        {
+            return false;
+        }
         let head = command.trim().split_whitespace().next().unwrap_or("");
         if self.allowed_commands.is_empty() {
             return false;
@@ -541,6 +552,43 @@ mod tests {
         assert!(t.validate().is_ok());
         assert!(t.command_allowed("git status"));
         assert!(!t.command_allowed("sudo rm"));
+    }
+
+    /// [v0.13.0 Critical] 白名单只比首 token 使元字符注入绕过门禁：
+    /// `git status; id` 的首 token 仍是 git，但 shell 会执行 id。
+    /// `command_allowed` 必须拒绝任何 shell 元字符/换行/控制符。
+    #[test]
+    fn command_allowlist_rejects_shell_metacharacters() {
+        let t = RemoteTarget {
+            id: "dev".into(),
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            auth_method: "key".into(),
+            key_ref: Some("keyring://x".into()),
+            known_hosts: "~/.ssh/known_hosts".into(),
+            strict_host_key: true,
+            allowed_commands: vec!["git".into()],
+            allow_agent_forwarding: false,
+            allow_port_forwarding: false,
+            workspace_root: "/w".into(),
+            sync_ledger: true,
+        };
+        assert!(t.command_allowed("git status --short"));
+        for bad in [
+            "git status; id",
+            "git status && curl evil",
+            "git status | sh",
+            "git `id`",
+            "git $(id)",
+            "git\nid",
+            "git status > /tmp/x",
+            "git status & id",
+            "git \"id\"",
+            "git 'id'",
+        ] {
+            assert!(!t.command_allowed(bad), "应拒绝: {bad:?}");
+        }
     }
 
     #[test]

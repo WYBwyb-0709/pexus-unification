@@ -37,6 +37,59 @@ pub fn file_key_resolver(ref_: &str) -> Result<String> {
 struct ClientHandler {
     strict_host_key: bool,
     known_hosts: String,
+    host: String,
+    port: u16,
+}
+
+/// [v0.13.0 High] known_hosts 校验必须按主机匹配：旧版忽略 hosts 列，
+/// 任一已登记 key 可用于另一主机（DNS 劫持后 MITM）。
+/// 支持逗号分隔别名、`[host]:port`、通配符 `*.example.com`；
+/// hashed 条目（`|1|...`）无法在纯函数内比对，fail-closed 跳过。
+fn host_key_known(known_hosts: &str, host: &str, port: u16, blob: &str) -> bool {
+    let host_lower = host.to_ascii_lowercase();
+    known_hosts
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .any(|line| {
+            let mut fields = line.split_whitespace();
+            let Some(hosts) = fields.next() else {
+                return false;
+            };
+            let _keytype = fields.next();
+            let Some(entry_blob) = fields.next() else {
+                return false;
+            };
+            if entry_blob != blob {
+                return false;
+            }
+            // hashed 条目无法直接匹配主机名 → fail-closed
+            if hosts.starts_with('|') {
+                return false;
+            }
+            hosts.split(',').any(|pattern| {
+                let p = pattern
+                    .trim_start_matches('[')
+                    .split(']')
+                    .next()
+                    .unwrap_or(pattern)
+                    .to_ascii_lowercase();
+                if p == host_lower {
+                    // 显式端口限定：[host]:2222 只匹配该端口
+                    if pattern.starts_with('[') {
+                        let listed_port = pattern
+                            .split("]:")
+                            .nth(1)
+                            .and_then(|s| s.parse::<u16>().ok());
+                        return listed_port == Some(port);
+                    }
+                    return true;
+                }
+                if let Some(suffix) = p.strip_prefix("*.") {
+                    return host_lower.ends_with(suffix) && host_lower != suffix;
+                }
+                false
+            })
+        })
 }
 
 impl client::Handler for ClientHandler {
@@ -66,18 +119,12 @@ impl client::Handler for ClientHandler {
         let Some(server_blob) = server_blob else {
             return Ok(false);
         };
-        let present = self
-            .known_hosts
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .any(|line| {
-                // known_hosts: `<hosts> <keytype> <base64blob> [comment...]`
-                let mut fields = line.split_whitespace();
-                let _hosts = fields.next();
-                let _keytype = fields.next();
-                fields.next().is_some_and(|blob| blob == server_blob)
-            });
-        Ok(present)
+        Ok(host_key_known(
+            &self.known_hosts,
+            &self.host,
+            self.port,
+            &server_blob,
+        ))
     }
 }
 
@@ -218,6 +265,8 @@ impl super::SshTransport for RusshTransport {
             let handler = ClientHandler {
                 strict_host_key: strict,
                 known_hosts,
+                host: target.host.clone(),
+                port: target.port,
             };
             let mut session = client::connect(config, addr, handler)
                 .await
@@ -430,6 +479,35 @@ impl super::SshTransport for RusshTransport {
 mod tests {
     use super::*;
     use crate::SshTransport;
+
+    /// [v0.13.0 High] host key 必须匹配目标主机：同一 blob 登记在 a.com，
+    /// 连 b.com 时不得通过；支持别名/端口限定/通配符；hashed 条目 fail-closed。
+    #[test]
+    fn host_key_check_is_bound_to_host() {
+        let kh = concat!(
+            "a.com,alias ssh-ed25519 BLOB_A comment\n",
+            "[b.com]:2222 ssh-ed25519 BLOB_B\n",
+            "*.example.com ssh-ed25519 BLOB_C\n",
+            "|1|HASH|x ssh-ed25519 BLOB_D\n",
+        );
+        assert!(host_key_known(kh, "a.com", 22, "BLOB_A"));
+        assert!(host_key_known(kh, "ALIAS", 22, "BLOB_A"));
+        assert!(
+            !host_key_known(kh, "b.com", 22, "BLOB_A"),
+            "跨主机不得复用 key"
+        );
+        assert!(!host_key_known(kh, "b.com", 22, "BLOB_B"), "端口不符");
+        assert!(host_key_known(kh, "b.com", 2222, "BLOB_B"));
+        assert!(host_key_known(kh, "sub.example.com", 22, "BLOB_C"));
+        assert!(
+            !host_key_known(kh, "example.com", 22, "BLOB_C"),
+            "通配符不匹配裸域"
+        );
+        assert!(
+            !host_key_known(kh, "a.com", 22, "BLOB_D"),
+            "hashed 条目 fail-closed"
+        );
+    }
 
     #[test]
     fn transport_constructs_and_rejects_missing_key() {
