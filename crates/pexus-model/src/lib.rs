@@ -124,12 +124,26 @@ fn redact(text: &str) -> String {
         };
         out.push_str(&rest[..end]);
         out.push_str("[REDACTED]");
+        // [v0.11.0 High] 旧实现从 after 立即找终止符，而 `api_key":` 这类 marker
+        // 已吞掉值的左引号，导致 after 以 `"` 开头 → skip=0 → 明文值原样 push。
+        // 新逻辑：先跳过前导引号/空白/冒号/等号，再吞到值的结束边界整体丢弃。
         let after = &rest[end..];
-        let skip = after
-            .char_indices()
-            .find(|(_, c)| c.is_whitespace() || matches!(c, '"' | '}' | ','))
-            .map(|(i, _)| i)
-            .unwrap_or(after.len());
+        let bytes = after.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() && matches!(bytes[i], b'"' | b'\'' | b':' | b'=' | b' ' | b'\t') {
+            i += 1;
+        }
+        let value_start = i;
+        while i < bytes.len()
+            && !matches!(
+                bytes[i],
+                b'"' | b'\'' | b' ' | b'\t' | b'\n' | b'\r' | b'}' | b',' | b';'
+            )
+        {
+            i += 1;
+        }
+        // 若跳过后没有值（i == value_start），吞掉剩余全部避免尾部明文泄露。
+        let skip = if i > value_start { i } else { bytes.len() };
         rest = &after[skip..];
     }
     out
@@ -663,7 +677,14 @@ impl ModelRouter {
         if provider.id.trim().is_empty() || provider.models.is_empty() {
             return Err(PexusError::Config("provider 配置不完整".into()));
         }
-        self.providers.write().push(provider);
+        // [v0.11.0 Low] 幂等：同一 id 已存在则更新而非重复 push，
+        // 避免 CLI auth setup 重复添加后 providers()/auth_status 出现重复条目。
+        let mut providers = self.providers.write();
+        if let Some(existing) = providers.iter_mut().find(|p| p.id == provider.id) {
+            *existing = provider;
+        } else {
+            providers.push(provider);
+        }
         Ok(())
     }
 
@@ -976,5 +997,21 @@ mod tests {
         assert!(!serde_json::to_string(&events[0].payload)
             .unwrap()
             .contains("pong"));
+    }
+
+    /// [v0.11.0 High 回归] JSON/等号形式的值不得因前导引号而明文绕过脱敏。
+    #[test]
+    fn redact_does_not_leak_quoted_values() {
+        assert_eq!(
+            redact(r#"{"api_key":"mysecret123"}"#),
+            r#"{"api_key":[REDACTED]"}"#
+        );
+        let kv = redact("token=mysecret123 rest");
+        assert!(kv.contains("[REDACTED]") && !kv.contains("mysecret123"));
+        let pw = redact("password=\"hunter2\", ok");
+        assert!(pw.contains("[REDACTED]") && !pw.contains("hunter2"));
+        // Bearer 仍正确。
+        let bearer = redact("Bearer sk-abcdefghijklmnop done");
+        assert!(!bearer.contains("abcdefghijklmnop"));
     }
 }

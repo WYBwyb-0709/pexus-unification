@@ -830,8 +830,10 @@ fn timestamp(v: &Value, keys: &[&str]) -> Option<i64> {
 
 /// 秒级时间戳补齐为毫秒；已经是毫秒的保持不变（上游阈值 1e12，严格大于）。
 fn normalize_epoch(n: i64) -> i64 {
-    if n.abs() <= 1_000_000_000_000 {
-        n * 1000
+    // [v0.11.0 Medium] 原 `n.abs()` 对 i64::MIN 溢出（debug panic / release 静默错误）；
+    // 用 unsigned_abs + checked_mul，越界时原样返回，避免溢出。
+    if n.unsigned_abs() <= 1_000_000_000_000 {
+        n.checked_mul(1000).unwrap_or(n)
     } else {
         n
     }
@@ -1337,6 +1339,9 @@ mod tests {
         assert_eq!(normalize_epoch(999_999_999_999), 999_999_999_999_000);
         assert_eq!(normalize_epoch(1_000_000_000_001), 1_000_000_000_001);
         assert_eq!(normalize_epoch(1_700_000_000), 1_700_000_000_000);
+        // [v0.11.0] i64::MIN 不再因 abs() 溢出 panic；原样返回。
+        assert_eq!(normalize_epoch(i64::MIN), i64::MIN);
+        assert_eq!(normalize_epoch(-1_700_000_000), -1_700_000_000_000);
     }
 
     /// 上游 sess-wb1.jsonl 首行携带 projectName=商城重构（codebuddy.rs:123-136）。

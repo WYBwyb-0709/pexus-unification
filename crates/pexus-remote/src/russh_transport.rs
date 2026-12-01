@@ -49,18 +49,33 @@ impl client::Handler for ClientHandler {
         if !self.strict_host_key {
             return Ok(true);
         }
-        // 严格校验：服务器公钥必须出现在配置的 known_hosts 内容中。
-        let fingerprint = format!("{key:?}");
+        // [v0.11.0 High] 严格 host key 校验：用密钥的 OpenSSH 表示做结构化精确比对，
+        // 取代旧版 `format!("{key:?}")` 的 Debug 字符串包含匹配——后者永不匹配
+        // （Debug 输出是 `PublicKeyOrCertificate { ... }`，非 base64 blob），
+        // 导致严格模式全部连接失败，且并非真正的密钥校验（无法防 MITM）。
+        use russh::keys::PublicKeyOrCertificate;
+        let server_blob = match key {
+            PublicKeyOrCertificate::PublicKey { key, .. } => key
+                .to_openssh()
+                .ok()
+                .and_then(|s| s.split_whitespace().nth(1).map(str::to_string)),
+            // 证书公钥由 kex 层单独校验；这里仅接受显式配置的证书场景无法通过，
+            // fail-closed 更安全。
+            PublicKeyOrCertificate::Certificate(_) => None,
+        };
+        let Some(server_blob) = server_blob else {
+            return Ok(false);
+        };
         let present = self
             .known_hosts
             .lines()
             .filter(|l| !l.trim_start().starts_with('#'))
             .any(|line| {
-                line.split_whitespace().skip(1).any(|field| {
-                    // known_hosts 的第三个字段是 base64 公钥；与 russh 的 Debug 输出做保守比对。
-                    field.len() > 40
-                        && (fingerprint.contains(field) || field.contains(&fingerprint))
-                })
+                // known_hosts: `<hosts> <keytype> <base64blob> [comment...]`
+                let mut fields = line.split_whitespace();
+                let _hosts = fields.next();
+                let _keytype = fields.next();
+                fields.next().is_some_and(|blob| blob == server_blob)
             });
         Ok(present)
     }
@@ -243,6 +258,7 @@ impl super::SshTransport for RusshTransport {
             _ => command.to_string(),
         };
         let started = Instant::now();
+        let budget_ms = timeout_ms;
         let output = self.run(async move {
             let session = session.lock().await;
             let mut channel = session
@@ -253,19 +269,45 @@ impl super::SshTransport for RusshTransport {
                 .exec(true, command.as_str())
                 .await
                 .map_err(|e| PexusError::External(format!("执行命令失败: {e}")))?;
+            const MAX_OUTPUT: usize = 1_048_576;
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut code = None;
-            loop {
-                let msg = channel.wait().await;
-                let Some(msg) = msg else { break };
-                match msg {
-                    ChannelMsg::Data { data } => stdout.extend_from_slice(&data),
-                    ChannelMsg::ExtendedData { data, .. } => stderr.extend_from_slice(&data),
-                    ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
-                    ChannelMsg::Close => break,
-                    _ => {}
+            // [v0.11.0 High] 原 wait 循环无超时，远端不关闭通道即无限阻塞；
+            // 输出也在循环结束后才截断，期间可吃满内存。现用 tokio::time::timeout
+            // 包裹整个收包循环，并在循环内做上限检查，超限立即停止读取。
+            let wait = async {
+                loop {
+                    let msg = channel.wait().await;
+                    let Some(msg) = msg else { break };
+                    match msg {
+                        ChannelMsg::Data { data } => {
+                            if stdout.len() + data.len() <= MAX_OUTPUT {
+                                stdout.extend_from_slice(&data);
+                            }
+                        }
+                        ChannelMsg::ExtendedData { data, .. } => {
+                            if stderr.len() + data.len() <= MAX_OUTPUT {
+                                stderr.extend_from_slice(&data);
+                            }
+                        }
+                        ChannelMsg::ExitStatus { exit_status } => code = Some(exit_status as i32),
+                        ChannelMsg::Close => break,
+                        _ => {}
+                    }
                 }
+            };
+            if budget_ms > 0 {
+                if tokio::time::timeout(Duration::from_millis(budget_ms), wait)
+                    .await
+                    .is_err()
+                {
+                    return Err(PexusError::Timeout(format!(
+                        "远程执行超过 {budget_ms}ms 墙钟预算"
+                    )));
+                }
+            } else {
+                wait.await;
             }
             Ok((stdout, stderr, code.unwrap_or(0)))
         })?;

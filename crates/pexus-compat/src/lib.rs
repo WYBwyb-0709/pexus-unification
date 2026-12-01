@@ -164,7 +164,19 @@ impl HostAdapter for IsolatedJsHost {
                 self.crash(plugin_id, &e.to_string());
             }
         }
-        self.plugins.write().get_mut(plugin_id).unwrap().1 = Instant::now();
+        // [v0.11.0 High] 上面的 crash / 并发 unload 可能已移除插件，
+        // 旧实现 get_mut(...).unwrap() 在 panic=abort 下直接终止网关。
+        // 重新查表并仅在仍存在时更新时间戳；缺失则视为调用已失效。
+        let mut plugins = self.plugins.write();
+        match plugins.get_mut(plugin_id) {
+            Some(entry) => entry.1 = Instant::now(),
+            None => {
+                drop(plugins);
+                return Err(PexusError::NotFound(format!(
+                    "插件在调用期间被卸载: {plugin_id}"
+                )));
+            }
+        }
         result
     }
 
@@ -429,5 +441,23 @@ mod tests {
         host.load("p", "code").unwrap();
         assert_eq!(host.sweep_idle(0).len(), 1);
         assert!(host.loaded().is_empty());
+    }
+
+    /// [v0.11.0 High 回归] 插件调用返回含 "panic" 的错误会触发 crash 移除插件，
+    /// 旧实现随后 get_mut().unwrap() 必然 panic（release panic=abort 终止网关）。
+    #[test]
+    fn invoke_after_crash_does_not_panic() {
+        let crashing: CapabilityProxy = Arc::new(|_api: &str, _args: &serde_json::Value| {
+            Err(PexusError::External("plugin panicked internally".into()))
+        });
+        let host = IsolatedJsHost::new(MirrorSource::Cordis, crashing, HostLimits::default());
+        host.load("p", "code").unwrap();
+        // 第一次调用触发 crash；不得 panic。
+        let r = host.invoke("p", "any.api", &serde_json::json!({}));
+        assert!(r.is_err());
+        assert!(host.crashed().iter().any(|p| p == "p"));
+        // 后续调用明确返回「已崩溃」，仍不 panic。
+        let r2 = host.invoke("p", "any.api", &serde_json::json!({}));
+        assert!(r2.is_err());
     }
 }

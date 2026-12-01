@@ -160,13 +160,15 @@ impl RemoteManager {
     }
 
     fn ensure_connected(&self, target: &RemoteTarget, ctx: &CausationContext) -> Result<()> {
-        if self.connections.read().contains_key(&target.id) {
-            self.connections
-                .write()
-                .get_mut(&target.id)
-                .unwrap()
-                .last_used = Instant::now();
-            return Ok(());
+        // [v0.11.0 Medium] 原实现先 read() 判定存在再 write().get_mut().unwrap()，
+        // 两次加锁之间并发 disconnect/sweep_idle 可移除条目 → panic。
+        // 合并为单个 write 临界区，存在则原地更新时间戳，无需 unwrap。
+        {
+            let mut connections = self.connections.write();
+            if let Some(conn) = connections.get_mut(&target.id) {
+                conn.last_used = Instant::now();
+                return Ok(());
+            }
         }
         self.transport.connect(target)?;
         self.connections.write().insert(

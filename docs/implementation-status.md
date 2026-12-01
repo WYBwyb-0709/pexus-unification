@@ -587,3 +587,53 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 - **Nostr PQC / NIP-46 bunker**：见上表，未采纳。
 
 **验收**：`scripts/verify.sh` 全绿；types 28/28（新增 3 项）、bridge 27/27；HTTP/stdio 承载子串断言兼容围栏。
+
+---
+
+## §18.28 v0.11.0 — 三路子代理深审：脱敏绕过 / panic 终止 / SSH 校验 / 资源边界 / 并发竞态
+
+> 轮次：网络调研 + 3 路并行子代理审查 + 加固（2026-12-01）。子代理分工：①网络调研（MCP 2026-07-28 changelog、MCP 安全最佳实践、CHI 2026 确认 UI 研究、供应链 CVE）；②深审 runtime/model/cli/keyring/remote/subagent；③深审 unifychat/formats/compat/mirror/external。所有缺陷均由子代理在独立临时工程复现后提交。
+
+### 调研结论（规范/实践 → 落地）
+
+| 信号 | 判断 | 落地 |
+| --- | --- | --- |
+| MCP 2026-07-28 changelog（SEP-2575） | `logging/setLevel`、`notifications/initialized`、`ping` 已移除；Logging/Roots/Sampling 弃用，日志走每请求 `_meta.logLevel` | 记录：本实现保留 `ping` 作兼容探测（承载脚本依赖），不新增已弃用原语 |
+| 错误码分区 / 进度 / completion | `-32020..-32099` 规范保留；progress 仅由 `_meta.progressToken` 触发；completion 未实现应回 -32601 | 记录待评估，本轮聚焦已复现缺陷 |
+| CHI 2026 确认 UI 研究 | 中间确认点比末端确认更受偏好（-13.54% 耗时） | 记录；本实现 MRTR 已在不可逆副作用前确认 |
+| 供应链 CVE（CVE-2026-111091/55580/75130） | 配置文件加载前须信任校验、安全策略默认须开启、指令须清洗 | 记录；本地 loopback 场景沿用既有 token/host 校验边界 |
+
+### 审查确认并修复的真实缺陷（9 项）
+
+| # | 严重度 | 位置 | 缺陷 | 修复 |
+| --- | --- | --- | --- | --- |
+| 1 | High | `pexus-model` redact | marker `api_key":` 吞掉左引号后 skip=0，明文值绕过脱敏进日志 | 重写扫描：跳前导引号/空白后整体吞到值边界 |
+| 2 | High | `pexus-unifychat` import | 只脱敏 `content`，title/project_name/tool_calls.input/attachments 明文落盘 | 新增 `redact_conversation` + 递归 `redact_value`（含敏感 key 名整体抹除） |
+| 3 | Medium | `pexus-unifychat` match_api_key | marker 大小写敏感，API_KEY= / Api-Key: 漏脱敏 | ASCII 不敏感匹配 + 补 token=/password:/access_token= 变体 |
+| 4 | High | `pexus-compat` invoke | crash 后 `get_mut().unwrap()` 必 panic（release panic=abort 终止网关） | 重新查表，缺失则返回 NotFound |
+| 5 | High | `pexus-mirror` glob_match | 递归实现：`pattern="*"` + 20 万字符栈溢出，`*a*a*a...` 多项式回溯 | 迭代 DP + 4096 长度上限 |
+| 6 | High | `pexus-remote` host key | `format!("{key:?}")` Debug 串与 known_hosts blob 比对永不匹配，严格模式全失败且无法防 MITM | 用 `PublicKey::to_openssh()` 提取 blob 精确比对 |
+| 7 | High | `pexus-remote` exec | wait 循环无超时（软约束失效）+ 输出循环结束后才截断（期间可 OOM） | `tokio::time::timeout` 包裹 + 循环内上限检查 |
+| 8 | Medium | `pexus-remote` ensure_connected | read/write 两次加锁间并发移除 → unwrap panic | 单 write 临界区内检查+更新 |
+| 9 | Medium | `pexus-subagent` finish | 阻塞执行期间并发 cancel 被 Completed 覆盖，误报成功 | 仅 Running/Spawning 才落终态，Cancelled 保留 |
+| 10 | Medium | `pexus-unifychat` normalize_epoch | `i64::MIN.abs()` 溢出 | `unsigned_abs()` + `checked_mul` |
+| 11 | Low | `pexus-model` add_provider | 非幂等重复 push | 按 id 去重更新 |
+
+### 变更清单
+
+- `crates/pexus-model/src/lib.rs`：redact 重写 + 单测；add_provider 幂等。
+- `crates/pexus-unifychat/src/lib.rs`：match_api_key 大小写不敏感 + 变体；`redact_conversation`/`redact_value` 全字段递归脱敏 + 2 单测；导入路径改调 redact_conversation。
+- `crates/pexus-unifychat/src/formats.rs`：normalize_epoch 溢出修复 + 测试补充。
+- `crates/pexus-compat/src/lib.rs`：invoke 重新查表 + panic 回归测试。
+- `crates/pexus-mirror/src/lib.rs`：glob_match 迭代 DP + 边界测试。
+- `crates/pexus-remote/src/{lib.rs,russh_transport.rs}`：host key 结构化比对、exec 超时+输出上限、ensure_connected 单临界区。
+- `crates/pexus-subagent/src/lib.rs`：终态竞态修复。
+- `docs/implementation-status.md`：追加本轮。
+
+### 边界与未采纳项
+
+- **remote exec 证书 host key**：`PublicKeyOrCertificate::Certificate` 场景 fail-closed 返回 false（证书由 kex 层单独校验），本地部署以普通公钥为主，可接受。
+- **mirror glob 4096 上限**：超过上限的 pattern/text 直接返回 false（fail-closed），镜像 API 名与工具名远低于此阈值。
+- **MCP 错误码/进度/completion**：本轮先修已复现缺陷，协议增强记录待跟进。
+
+**验收**：`scripts/verify.sh` 全绿；新增 7 个单测（redact 引号绕过/大小写/嵌套脱敏/glob 边界/compat crash/epoch MIN 等）；全部修改 crate 测试通过。

@@ -99,6 +99,121 @@ pub fn redact_text(input: &str) -> (String, Vec<String>) {
     (out, found)
 }
 
+/// [v0.11.0 High] 递归脱敏 JSON 值：对所有字符串叶子应用 redact_text，
+/// 覆盖 tool_calls.input 等此前明文落盘的嵌套字段。返回是否命中过敏感串。
+fn redact_value(v: &mut serde_json::Value) -> bool {
+    const SENSITIVE_KEYS: &[&str] = &[
+        "api_key",
+        "apikey",
+        "api-key",
+        "token",
+        "access_token",
+        "password",
+        "secret",
+        "authorization",
+        "credential",
+        "private_key",
+    ];
+    fn sensitive_key(k: &str) -> bool {
+        let lower = k.to_ascii_lowercase();
+        SENSITIVE_KEYS.iter().any(|s| lower.contains(s))
+    }
+    fn wipe(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::String(s) => *s = "[REDACTED_KEY]".into(),
+            serde_json::Value::Object(map) => {
+                for val in map.values_mut() {
+                    wipe(val);
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for val in arr.iter_mut() {
+                    wipe(val);
+                }
+            }
+            other => *other = serde_json::Value::String("[REDACTED_KEY]".into()),
+        }
+    }
+    let mut hit = false;
+    match v {
+        serde_json::Value::String(s) => {
+            let (clean, fields) = redact_text(s);
+            if !fields.is_empty() {
+                *s = clean;
+                hit = true;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            // [v0.11.0] 敏感 key 名 → 整体抹除其 value（如 tool_calls.input.api_key），
+            // 即便 value 自身不含可识别 marker 也不得明文落盘。
+            for (k, val) in map.iter_mut() {
+                if sensitive_key(k) {
+                    wipe(val);
+                    hit = true;
+                } else {
+                    hit |= redact_value(val);
+                }
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for val in arr.iter_mut() {
+                hit |= redact_value(val);
+            }
+        }
+        _ => {}
+    }
+    hit
+}
+
+/// [v0.11.0 High] 对整条导入会话脱敏：title / project_name / 每条消息的
+/// content / tool_calls / attachments 全部覆盖（此前只脱敏 content）。
+fn redact_conversation(c: &mut ImportedConversation) {
+    let mut hit = false;
+    if let Some(title) = c.title.as_deref() {
+        let (clean, fields) = redact_text(title);
+        if !fields.is_empty() {
+            c.title = Some(clean);
+            hit = true;
+        }
+    }
+    if let Some(project) = c.project_name.as_deref() {
+        let (clean, fields) = redact_text(project);
+        if !fields.is_empty() {
+            c.project_name = Some(clean);
+            hit = true;
+        }
+    }
+    for m in &mut c.messages {
+        let (clean, fields) = redact_text(&m.content);
+        if !fields.is_empty() {
+            m.content = clean;
+            hit = true;
+        }
+        if let Some(tcs) = m.tool_calls.as_mut() {
+            for tc in tcs.iter_mut() {
+                hit |= redact_value(tc);
+            }
+        }
+        if let Some(atts) = m.attachments.as_mut() {
+            for a in atts.iter_mut() {
+                let (clean, fields) = redact_text(&a.name);
+                if !fields.is_empty() {
+                    a.name = clean;
+                    hit = true;
+                }
+                let (clean, fields) = redact_text(&a.ref_);
+                if !fields.is_empty() {
+                    a.ref_ = clean;
+                    hit = true;
+                }
+            }
+        }
+    }
+    if hit {
+        c.redacted = true;
+    }
+}
+
 // ---- 单遍模式匹配器：在 chars 的 pos 处判定是否起始一类敏感串，返回 (char 长度, label) ----
 
 fn digit(c: &char) -> bool {
@@ -162,15 +277,37 @@ fn match_token(c: &[char], p: usize) -> Option<(usize, &'static str)> {
 }
 
 fn match_api_key(c: &[char], p: usize) -> Option<(usize, &'static str)> {
-    for marker in ["api_key=", "api_key:", "api-key=", "api-key:"] {
+    // [v0.11.0 Medium] marker 大小写不敏感（API_KEY=/Api-Key: 曾漏脱敏），
+    // 并补充无下划线/连字符变体（apikey=, password=, authorization=）。
+    const MARKERS: &[&str] = &[
+        "api_key=",
+        "api_key:",
+        "api-key=",
+        "api-key:",
+        "apikey=",
+        "apikey:",
+        "password=",
+        "password:",
+        "authorization=",
+        "authorization:",
+        "token=",
+        "token:",
+        "access_token=",
+    ];
+    for marker in MARKERS {
         let mc: Vec<char> = marker.chars().collect();
-        if p + mc.len() <= c.len() && c[p..p + mc.len()] == mc[..] {
+        if p + mc.len() <= c.len()
+            && c[p..p + mc.len()]
+                .iter()
+                .zip(mc.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
             let mut q = p + mc.len();
-            while q < c.len() && c[q].is_whitespace() {
+            while q < c.len() && (c[q].is_whitespace() || c[q] == '"' || c[q] == '\'') {
                 q += 1;
             }
             let value_start = q;
-            while q < c.len() && !c[q].is_whitespace() {
+            while q < c.len() && !c[q].is_whitespace() && c[q] != '"' && c[q] != '\'' {
                 q += 1;
             }
             if q > value_start {
@@ -499,13 +636,8 @@ impl UnifyChat {
                     skipped += 1;
                     continue;
                 }
-                for m in &mut c.messages {
-                    let (redacted, fields) = redact_text(&m.content);
-                    m.content = redacted;
-                    if !fields.is_empty() {
-                        c.redacted = true;
-                    }
-                }
+                // [v0.11.0 High] 全字段脱敏，取代此前只脱敏 content 的漏检。
+                redact_conversation(&mut c);
                 c.hash = c.compute_hash();
                 c.imported_at = chrono::Utc::now().timestamp_millis();
                 store.insert(key, c);
@@ -869,5 +1001,28 @@ mod tests {
         let wm = svc.sync(ChatSource::Cloud, None).unwrap();
         assert!(wm.last_sync_at > 0);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// [v0.11.0 Medium 回归] marker 大小写不敏感。
+    #[test]
+    fn redact_api_key_is_case_insensitive() {
+        let (a, f) = redact_text("API_KEY=s3cr3tvalue123");
+        assert!(!f.is_empty() && !a.contains("s3cr3tvalue123"));
+        let (b, f2) = redact_text("Api-Key: another_secret_value");
+        assert!(!f2.is_empty() && !b.contains("another_secret_value"));
+    }
+
+    /// [v0.11.0 High 回归] 全字段脱敏：title/project/tool_calls/attachments 不漏。
+    #[test]
+    fn redact_value_covers_nested_fields() {
+        let mut v = serde_json::json!({
+            "input": {"api_key": "TOOLSECRET123456", "safe": "hello"},
+            "args": ["token=ABCD1234EFGH", "plain"]
+        });
+        assert!(redact_value(&mut v));
+        let s = serde_json::to_string(&v).unwrap();
+        assert!(!s.contains("TOOLSECRET123456"));
+        assert!(!s.contains("ABCD1234EFGH"));
+        assert!(s.contains("hello") && s.contains("plain"));
     }
 }

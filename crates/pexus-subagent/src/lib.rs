@@ -198,33 +198,46 @@ impl SubagentManager {
             }
             return self.cancel_internal(&id, &child_ctx, &reason);
         }
-        let mut h = self.handles.write();
-        let entry = h.get_mut(&id).unwrap();
-        match result {
-            Ok(value) => {
-                entry.state = SubagentState::Completed;
-                entry.result = Some(value.clone());
+        // [v0.11.0 Medium] executor 阻塞执行期间另一线程可能已 cancel(id)/send，
+        // 旧实现无条件写 Completed/Failed 并覆盖 result/usage，导致已取消的子 agent
+        // 被误报成功。现仅当仍处于 Running/Spawning 时才落终态；Cancelled 保留取消态。
+        let emit_payload = {
+            let mut h = self.handles.write();
+            let Some(entry) = h.get_mut(&id) else {
+                return Err(PexusError::NotFound(format!("子 agent 已移除: {id}")));
+            };
+            if !matches!(
+                entry.state,
+                SubagentState::Running | SubagentState::Spawning
+            ) {
+                // 已被 cancel 等改变状态：只记录 usage，不覆盖终态/结果。
                 entry.usage = usage;
-                drop(h);
-                self.emit(
-                    EventType::SubagentResult,
-                    &child_ctx,
-                    serde_json::json!({"subagent_id": id, "result": value}),
-                );
+                None
+            } else {
+                match &result {
+                    Ok(value) => {
+                        entry.state = SubagentState::Completed;
+                        entry.result = Some(value.clone());
+                        entry.usage = usage;
+                        Some(serde_json::json!({"subagent_id": id, "result": value}))
+                    }
+                    Err(e) => {
+                        entry.state = SubagentState::Failed;
+                        entry.error = Some(e.to_string());
+                        entry.usage = usage;
+                        Some(serde_json::json!({"subagent_id": id, "error": e.to_string()}))
+                    }
+                }
             }
-            Err(e) => {
-                entry.state = SubagentState::Failed;
-                entry.error = Some(e.to_string());
-                entry.usage = usage;
-                drop(h);
-                self.emit(
-                    EventType::SubagentResult,
-                    &child_ctx,
-                    serde_json::json!({"subagent_id": id, "error": e.to_string()}),
-                );
-            }
+        };
+        if let Some(payload) = emit_payload {
+            self.emit(EventType::SubagentResult, &child_ctx, payload);
         }
-        Ok(self.handles.read().get(&id).cloned().unwrap())
+        self.handles
+            .read()
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| PexusError::NotFound(format!("子 agent 已移除: {id}")))
     }
 
     fn cancel_internal(

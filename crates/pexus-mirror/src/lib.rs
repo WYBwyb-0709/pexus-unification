@@ -255,18 +255,42 @@ impl Mirror {
     }
 }
 
+/// [v0.11.0 High] 迭代glob匹配，O(pattern × text)时间、O(text)空间，无递归栈风险。
+/// 输入设硬上限，防止超长 pattern/text 造成内存与回溯放大（原递归实现
+/// `pattern="*"` + 20万字符即栈溢出，`*a*a*a...` 还有多项式回溯）。
 fn glob_match(pattern: &str, text: &str) -> bool {
-    fn inner(p: &[u8], t: &[u8]) -> bool {
-        if p.is_empty() {
-            return t.is_empty();
-        }
-        match p[0] {
-            b'*' => inner(&p[1..], t) || (!t.is_empty() && inner(p, &t[1..])),
-            b'?' => !t.is_empty() && inner(&p[1..], &t[1..]),
-            c => !t.is_empty() && c == t[0] && inner(&p[1..], &t[1..]),
-        }
+    const MAX_LEN: usize = 4096;
+    if pattern.len() > MAX_LEN || text.len() > MAX_LEN {
+        return false;
     }
-    inner(pattern.as_bytes(), text.as_bytes())
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    // dp[j] = 前 i 个 pattern 字符能否匹配前 j 个 text 字符；逐行滚动。
+    let mut prev = vec![false; t.len() + 1];
+    prev[0] = true;
+    for &pc in p {
+        let mut cur = vec![false; t.len() + 1];
+        match pc {
+            b'*' => {
+                cur[0] = prev[0];
+                for j in 1..=t.len() {
+                    cur[j] = prev[j] || cur[j - 1];
+                }
+            }
+            b'?' => {
+                for j in 1..=t.len() {
+                    cur[j] = prev[j - 1];
+                }
+            }
+            c => {
+                for j in 1..=t.len() {
+                    cur[j] = prev[j - 1] && c == t[j - 1];
+                }
+            }
+        }
+        prev = cur;
+    }
+    prev[t.len()]
 }
 
 /// 默认镜像定义（cordis 与 opencode）。R1 内置，签名在安装时计算。
@@ -409,5 +433,20 @@ mod tests {
         assert_eq!(e.event_type, EventType::OpaqueCall);
         m.opaque_policy().set_enabled(false);
         assert!(m.opaque_event(&ctx, "x", serde_json::json!({})).is_err());
+    }
+
+    /// [v0.11.0 High 回归] glob 匹配：语义正确 + 超长输入安全返回（不栈溢出/不卡死）。
+    #[test]
+    fn glob_match_is_bounded_and_correct() {
+        assert!(glob_match("tools.*", "tools.git"));
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("a?c", "abc"));
+        assert!(!glob_match("a?c", "ac"));
+        assert!(glob_match("*a*a*a", "baaa"));
+        assert!(!glob_match("*a*a*a", "baaac")); // 必须以 a 结尾
+                                                 // 超长 pattern/text 直接拒绝，避免旧递归实现的栈溢出与多项式回溯。
+        let huge = "x".repeat(200_000);
+        assert!(!glob_match("*", &huge));
+        assert!(!glob_match(&huge, "x"));
     }
 }
