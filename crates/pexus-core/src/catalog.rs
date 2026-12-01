@@ -283,6 +283,10 @@ impl ToolCatalog {
                 }
             }
         }
+        // [v0.12.0] MCP 2026-07-28：tools/list 确定性排序（SHOULD）——
+        // HashMap 迭代序不稳定会让每次 list 顺序漂移，破坏客户端缓存与
+        // LLM prompt cache 命中率。meta 元工具同样参与排序。
+        out.sort_unstable_by(|a, b| a.name.cmp(&b.name));
         out
     }
 
@@ -487,6 +491,28 @@ mod tests {
         c.enable("s", Mode::Ptc, "git_summary").unwrap();
         c.shrink("s");
         assert!(c.expanded("s").is_empty());
+    }
+
+    /// [v0.12.0] MCP 2026-07-28：tools/list 必须确定性排序（SHOULD），
+    /// 供客户端缓存列表并提高 LLM prompt cache 命中率；
+    /// HashMap 迭代序不稳定会导致每次 list 顺序漂移。
+    #[test]
+    fn visible_tools_are_deterministically_sorted() {
+        let c = ToolCatalog::new();
+        c.rebuild(vec![
+            tool("zeta", false, true),
+            tool("alpha", false, false),
+            tool("mid", false, true),
+        ]);
+        c.init_session("s", 1);
+        let names: Vec<String> = c
+            .visible_tools("s", Mode::Standard)
+            .iter()
+            .map(|t| t.name.clone())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted, "tools/list 应按名称确定性排序");
     }
 
     /// [v0.4.0] MCP 最佳实践：元工具需带 when_to_use / 示例 / 副作用提示，

@@ -38,7 +38,7 @@
     const fullParams = Object.assign({ session: state.session, mode: state.mode }, params || {});
     const body = { jsonrpc: '2.0', id, method, params: fullParams };
     // [v0.7.0 SEP-2243] 发送路由镜像头，网关无需解析 body 即可策略路由；
-    // 服务端会校验其与 body 一致，头/体不一致将被拒绝（-32600）。
+    // 服务端会校验其与 body 一致，头/体不一致将被拒绝（-32020 HeaderMismatchError）。
     const headers = { 'Content-Type': 'application/json', 'Mcp-Method': method };
     if (method === 'tools/call' && typeof fullParams.name === 'string') {
       headers['Mcp-Name'] = fullParams.name;

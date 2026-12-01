@@ -31,13 +31,13 @@ check("HTTP server/discover", disc["result"]["resultType"] == "complete"
       and disc["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] == "pexus",
       str(disc["result"].get("cacheScope", "")))
 
-# [v0.7.0] SEP-2243 头/体镜像：一致放行、不一致拒绝（-32600）
+# [v0.7.0/v0.12.0] SEP-2243 头/体镜像：一致放行、不一致拒绝（-32020 HeaderMismatchError）
 hdr_ok = rpc("tools/call", {"name": "echo", "arguments": {"text": "mirror-ok"}}, 102,
              {"Mcp-Method": "tools/call", "Mcp-Name": "echo"})
 check("HTTP 镜像头一致放行", "mirror-ok" in hdr_ok["result"]["content"][0]["text"], "")
 hdr_bad = rpc_raw("tools/call", {"name": "echo", "arguments": {"text": "x"}}, 103,
                   {"Mcp-Method": "tools/list"})
-check("HTTP 镜像头不一致拒绝", hdr_bad.get("error", {}).get("code") == -32600,
+check("HTTP 镜像头不一致拒绝", hdr_bad.get("error", {}).get("code") == -32020,
       str(hdr_bad.get("error", {}).get("code", "")))
 
 tools = rpc("tools/list", {}, 2)

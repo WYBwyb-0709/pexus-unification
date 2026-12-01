@@ -127,6 +127,13 @@ struct LoopEntry {
 const LOOP_MAX_ENTRIES: usize = 4096;
 const LOOP_TTL: Duration = Duration::from_secs(15 * 60);
 
+/// [v0.12.0] 单次工具调用的文本输出上限（256 KiB，字节）。
+///
+/// 超限时按 UTF-8 字符边界截断并附 TRUNCATED 标记；structuredContent 不受影响。
+/// 对齐 Codex CLI 的 per-tool output_token_limit 思路：防止单次调用把宿主
+/// Agent 的上下文窗口撑爆（OWASP ASI04 上下文耗尽的客户端侧缓解）。
+const MAX_TOOL_OUTPUT_BYTES: usize = 256 * 1024;
+
 /// Bridge。
 #[derive(Clone)]
 pub struct Bridge<H: RpcHandler + 'static> {
@@ -282,6 +289,33 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             .and_then(trace_id_from_traceparent)
             .map(str::to_string);
 
+        // [v0.12.0 SEP-2575] 版本协商：请求 _meta 声明的 protocolVersion 不受
+        // 支持时返回 UnsupportedProtocolVersionError -32022（MCP 保留区），
+        // 附 supportedVersions 供客户端重试；server/discover 例外——它本身就是
+        // 版本探测入口（stdio 向后兼容探测），任何声明都放行。
+        if method != "server/discover" {
+            let declared = meta
+                .as_ref()
+                .and_then(|m| m.get("io.modelcontextprotocol/protocolVersion"))
+                .and_then(|v| v.as_str());
+            if let Some(v) = declared {
+                if v != PROTOCOL_VERSION {
+                    return serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "error": {
+                            "code": -32022,
+                            "message": format!("Unsupported protocol version: {v}"),
+                            "data": {
+                                "requested": v,
+                                "supportedVersions": [PROTOCOL_VERSION],
+                                "suggestion": "调用 server/discover 获取服务器支持的版本列表。 / Call server/discover to list supported versions."
+                            }
+                        },
+                    });
+                }
+            }
+        }
+
         // 因果字段：显式 correlation_id > traceparent 的 trace-id > 新生成。
         let correlation = params
             .get("correlation_id")
@@ -304,7 +338,7 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             });
         }
 
-        let result = match method {
+        let mut result = match method {
             // [v0.7.0] MCP 2026-07-28: server/discover 为 MUST 实现方法。
             // 无状态发现：客户端可在发任何其他请求前一次性取回版本/能力/身份/指南，
             // 也用于 stdio 向后兼容探测（见规范 server/discover）。
@@ -432,13 +466,23 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                         // 注释并加 UNTRUSTED_TOOL_DATA 围栏，防止间接提示注入；
                         // structuredContent 保留原始结构，供 Agent 直接消费。
                         let clean = pexus_types::sanitize_tool_text(&r.content.to_string());
-                        let fenced = pexus_types::fence_untrusted(&clean.text, clean.stripped);
+                        // [v0.12.0] 输出有界：超 256 KiB 按字符边界截断并附标记，
+                        // 防止单次调用撑爆宿主上下文；structuredContent 不截断。
+                        let fenced = pexus_types::fence_untrusted(
+                            &truncate_tool_text(&clean.text),
+                            clean.stripped,
+                        );
                         let mut out = serde_json::json!({
                             "resultType": "complete",
                             "content": [{"type": "text", "text": fenced}],
                             "structuredContent": structured,
                             "isError": !r.ok,
                             "correlation_id": correlation,
+                        });
+                        // [v0.12.0] 结果 _meta 携带 serverInfo（规范 SHOULD）：
+                        // 网关/审计可识别结果来源服务器，无需额外往返。
+                        out["_meta"]["io.modelcontextprotocol/serverInfo"] = serde_json::json!({
+                            "name": "pexus", "version": env!("CARGO_PKG_VERSION")
                         });
                         // [v0.5.0 SEP-414] 回显 W3C Trace Context，供宿主/网关串联 span。
                         if let Some(tp) = &traceparent {
@@ -651,6 +695,13 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                 });
             }
         };
+        // [v0.12.0 SEP-2322] 所有 result 必带 resultType 字段：历史分支
+        // （subagents/spawn、ledger/query、mesh/*、unifychat/sync 等）漏标的
+        // 统一补 "complete"；已显式标注 input_required 的分支不受影响。
+        if let Some(obj) = result.as_object_mut() {
+            obj.entry("resultType")
+                .or_insert(serde_json::json!("complete"));
+        }
         serde_json::json!({
             "jsonrpc": "2.0", "id": id,
             "result": result,
@@ -911,6 +962,26 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// [v0.5.0] 当前实现的 MCP 协议版本（对齐 2026-07-28 无状态规范）。
 const PROTOCOL_VERSION: &str = "2026-07-28";
 
+/// [v0.12.0] 工具文本输出截断：超过 [`MAX_TOOL_OUTPUT_BYTES`] 时按 UTF-8
+/// 字符边界截断并附 TRUNCATED 标记（中英双语，含原始字节数供审计）。
+/// 截断只作用于 text 表示；structuredContent 保持完整。
+fn truncate_tool_text(text: &str) -> String {
+    if text.len() <= MAX_TOOL_OUTPUT_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_TOOL_OUTPUT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n[TRUNCATED] 输出超过 {} 字节上限，已截断 {} 字节；需要完整内容请缩小查询范围或分页获取。 / Output truncated ({} bytes dropped); narrow the query or paginate for full content.",
+        &text[..end],
+        MAX_TOOL_OUTPUT_BYTES,
+        text.len() - end,
+        text.len() - end,
+    )
+}
+
 /// [v0.5.0 SEP-414] 从 traceparent 提取 W3C trace-id。
 /// 格式 `00-<32hex trace-id>-<16hex span-id>-<2hex flags>`，取 trace-id 作为
 /// 跨 SDK/网关关联的 correlation_id，实现单 span tree 溯源。
@@ -1018,8 +1089,9 @@ fn actionable_error(code: &str, message: &str, tool: &str) -> serde_json::Value 
 /// 不得出现在 `server/discover` / `tools/list`。服务端若处理 body，必须校验
 /// 镜像头值与 body 一致；网关须转发无法识别的 `Mcp-Param-*` 头。
 ///
-/// 本实现：头缺失时不强制（兼容现有本地客户端与 stdio 迁移期）；头存在但
-/// 与 body 不一致时返回标准 `-32600 Invalid Request`，并给出精确字段名，
+/// [v0.12.0] 错误码对齐 SEP 错误码分区：头存在但与 body 不一致时返回
+/// 专属 `HeaderMismatchError -32020`（MCP 保留区 -32020..-32099），
+/// 不再借用 JSON-RPC `-32600`；给出精确字段名，
 /// 使被拆分的头/体无法绕过基于方法/名称的策略路由。
 fn validate_mirror_headers(
     headers: &BTreeMapLower,
@@ -1036,7 +1108,7 @@ fn validate_mirror_headers(
             return Err(serde_json::json!({
                 "jsonrpc": "2.0", "id": id,
                 "error": {
-                    "code": -32600,
+                    "code": -32020,
                     "message": "Mcp-Method header does not match JSON-RPC body method",
                     "data": {
                         "header": header_method,
@@ -1048,14 +1120,14 @@ fn validate_mirror_headers(
         }
     }
 
-    // Mcp-Name 只对这三类方法合法；其余方法若携带则以 -32600 拒绝。
+    // Mcp-Name 只对这三类方法合法；其余方法若携带则以 -32020 拒绝。
     if let Some(header_name) = headers.get("mcp-name") {
         let name_bearing = matches!(method, "tools/call" | "resources/read" | "prompts/get");
         if !name_bearing {
             return Err(serde_json::json!({
                 "jsonrpc": "2.0", "id": id,
                 "error": {
-                    "code": -32600,
+                    "code": -32020,
                     "message": "Mcp-Name header is not allowed for this method",
                     "data": {
                         "method": method,
@@ -1074,7 +1146,7 @@ fn validate_mirror_headers(
             return Err(serde_json::json!({
                 "jsonrpc": "2.0", "id": id,
                 "error": {
-                    "code": -32600,
+                    "code": -32020,
                     "message": "Mcp-Name header does not match JSON-RPC body params.name",
                     "data": {
                         "header": header_name,
@@ -1885,23 +1957,23 @@ mod tests {
         headers.insert("mcp-name".into(), "echo".into());
         assert!(validate_mirror_headers(&headers, &ok).is_ok());
 
-        // 方法头不一致。
+        // 方法头不一致 → [v0.12.0] HeaderMismatchError 专属错误码 -32020。
         headers.insert("mcp-method".into(), "tools/list".into());
         let err = validate_mirror_headers(&headers, &ok).unwrap_err();
-        assert_eq!(err["error"]["code"], -32600);
+        assert_eq!(err["error"]["code"], -32020);
 
         // 名称头不一致。
         headers.insert("mcp-method".into(), "tools/call".into());
         headers.insert("mcp-name".into(), "other".into());
         let err = validate_mirror_headers(&headers, &ok).unwrap_err();
-        assert_eq!(err["error"]["code"], -32600);
+        assert_eq!(err["error"]["code"], -32020);
 
         // Mcp-Name 不允许出现在 server/discover。
         let discover = serde_json::json!({
             "jsonrpc":"2.0","id":2,"method":"server/discover"
         });
         let err = validate_mirror_headers(&headers, &discover).unwrap_err();
-        assert_eq!(err["error"]["code"], -32600);
+        assert_eq!(err["error"]["code"], -32020);
     }
 
     /// [v0.7.0 SEP-414] 非法 traceparent 不回显、不参与 correlation；baggage 不反射。
@@ -2066,5 +2138,165 @@ mod tests {
         assert!(!constant_time_eq(b"secret", b"secret2"));
         assert!(!constant_time_eq(b"", b"x"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    /// [v0.12.0] SEP 错误码分区：HeaderMismatchError 正式分配 -32020
+    /// （-32020..-32099 为 MCP 保留区），不再借用 JSON-RPC -32600。
+    #[test]
+    fn header_mismatch_uses_dedicated_error_code() {
+        let req = serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"git","arguments":{}}
+        });
+        let mut headers = BTreeMapLower::new();
+        headers.insert("mcp-method".into(), "tools/list".into());
+        let err = validate_mirror_headers(&headers, &req).unwrap_err();
+        assert_eq!(err["error"]["code"], -32020, "err={err}");
+
+        // Mcp-Name 出现在不带名称的方法上 → 同属 HeaderMismatch。
+        let discover_req = serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"server/discover","params":{}
+        });
+        let mut headers = BTreeMapLower::new();
+        headers.insert("mcp-name".into(), "git".into());
+        let err = validate_mirror_headers(&headers, &discover_req).unwrap_err();
+        assert_eq!(err["error"]["code"], -32020);
+
+        // Mcp-Name 与 body params.name 不一致 → -32020。
+        let mut headers = BTreeMapLower::new();
+        headers.insert("mcp-name".into(), "other".into());
+        let err = validate_mirror_headers(&headers, &req).unwrap_err();
+        assert_eq!(err["error"]["code"], -32020);
+    }
+
+    /// [v0.12.0 SEP-2575] 客户端声明不支持的 protocolVersion → -32022
+    /// UnsupportedProtocolVersionError；server/discover 永远放行（协商探测）。
+    #[test]
+    fn unsupported_protocol_version_returns_32022() {
+        let b = Bridge::new(Arc::new(MockHandler), None);
+        let r = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/list",
+            "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2025-06-18"}}
+        }));
+        assert_eq!(r["error"]["code"], -32022, "r={r}");
+        assert!(r["error"]["data"]["supportedVersions"].is_array());
+
+        // 请求当前支持的版本 → 正常。
+        let ok = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/list",
+            "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":PROTOCOL_VERSION}}
+        }));
+        assert!(ok.get("error").is_none(), "ok={ok}");
+
+        // server/discover 是版本协商探测入口，任何版本声明都放行。
+        let probe = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":3,"method":"server/discover",
+            "params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2024-11-05"}}
+        }));
+        assert!(probe.get("error").is_none(), "probe={probe}");
+    }
+
+    /// [v0.12.0 SEP-2322] 所有 result 必带 resultType（含 Err 分支）。
+    struct FailingHandler;
+    impl RpcHandler for FailingHandler {
+        fn list_tools(&self, _: Mode, _: &str) -> Vec<ToolDescriptor> {
+            vec![]
+        }
+        fn call_tool(
+            &self,
+            _: &str,
+            _: serde_json::Value,
+            _: &CausationContext,
+            _: Mode,
+        ) -> Result<ToolResult> {
+            Err(PexusError::Io("boom".into()))
+        }
+        fn guide(&self, _: &str) -> String {
+            "guide".into()
+        }
+        fn set_mode(&self, _: &str, _: Mode, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn current_mode(&self, _: &str) -> Mode {
+            Mode::Standard
+        }
+    }
+
+    #[test]
+    fn tools_call_error_result_carries_result_type() {
+        let b = Bridge::new(Arc::new(FailingHandler), None);
+        let r = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"git","arguments":{}}
+        }));
+        assert_eq!(r["result"]["resultType"], "complete", "r={r}");
+        assert_eq!(r["result"]["isError"], true);
+    }
+
+    /// [v0.12.0] 工具输出有界：超过 256 KiB 上限截断并附标记，
+    /// 防止单次工具调用撑爆宿主上下文（Codex CLI output_token_limit 同思路）。
+    struct HugeOutputHandler;
+    impl RpcHandler for HugeOutputHandler {
+        fn list_tools(&self, _: Mode, _: &str) -> Vec<ToolDescriptor> {
+            vec![]
+        }
+        fn call_tool(
+            &self,
+            _: &str,
+            _: serde_json::Value,
+            _: &CausationContext,
+            _: Mode,
+        ) -> Result<ToolResult> {
+            Ok(ToolResult::success(serde_json::json!({
+                "text": "x".repeat(MAX_TOOL_OUTPUT_BYTES + 4096)
+            })))
+        }
+        fn guide(&self, _: &str) -> String {
+            "guide".into()
+        }
+        fn set_mode(&self, _: &str, _: Mode, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn current_mode(&self, _: &str) -> Mode {
+            Mode::Standard
+        }
+    }
+
+    #[test]
+    fn large_tool_output_is_truncated() {
+        let b = Bridge::new(Arc::new(HugeOutputHandler), None);
+        let r = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"git","arguments":{}}
+        }));
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.len() <= MAX_TOOL_OUTPUT_BYTES + 512,
+            "len={}",
+            text.len()
+        );
+        assert!(text.contains("TRUNCATED"), "应有截断标记");
+        // structuredContent 保留原始结构，不受文本截断影响。
+        assert_eq!(
+            r["result"]["structuredContent"]["text"]
+                .as_str()
+                .unwrap()
+                .len(),
+            MAX_TOOL_OUTPUT_BYTES + 4096
+        );
+    }
+
+    /// [v0.12.0] 每个结果 _meta 携带 serverInfo（SHOULD，供网关/审计识别来源）。
+    #[test]
+    fn tools_call_result_meta_carries_server_info() {
+        let b = Bridge::new(Arc::new(MockHandler), None);
+        let r = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"git","arguments":{}}
+        }));
+        assert_eq!(
+            r["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+            "pexus"
+        );
     }
 }

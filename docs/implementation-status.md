@@ -637,3 +637,43 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 - **MCP 错误码/进度/completion**：本轮先修已复现缺陷，协议增强记录待跟进。
 
 **验收**：`scripts/verify.sh` 全绿；新增 7 个单测（redact 引号绕过/大小写/嵌套脱敏/glob 边界/compat crash/epoch MIN 等）；全部修改 crate 测试通过。
+
+## §18.29 v0.12.0 — 规范再对齐：SEP 错误码分区 / resultType 全覆盖 / 确定性排序 / 输出有界
+
+### 调研结论（2026-12-01）
+
+- **依赖安全**：tokio 1.54.0 `Interval::poll_tick` UAF（RUSTSEC-2026-0384，已 yanked，修复 1.54.1）与 russh 客户端 EXT_INFO 无界累积（CVE-2026-116773，修复见 0.61+）、russh agent 帧无界分配（RUSTSEC-2026-0154，修复 0.60.3）。核对本仓 `Cargo.lock`：tokio 1.54.1、russh 0.65.4，**均已在修复版本之上，无需动作**。
+- **MCP 2026-07-28 错误码分区**（changelog Minor #12）：`-32000..-32019` 实现自定义，`-32020..-32099` MCP 保留；`HeaderMismatchError` 正式分配 **-32020**（此前草案 -32001）。
+- **SEP-2322**：所有 result 必带 `resultType`（客户端对旧服务器省略时按 complete 处理，但我们自己就是新协议服务器，必须发）。
+- **SEP-2575**：`_meta` 声明的 protocolVersion 不受支持 → `UnsupportedProtocolVersionError` **-32022**（此前仅 initialize 回显声明值，未校验）。
+- **tools/list 确定性排序（SHOULD）**：供客户端缓存、提升 LLM prompt cache 命中率。
+- **结果 `_meta` 携带 `io.modelcontextprotocol/serverInfo`（SHOULD）**。
+- **Agent 工具趋势**（Claude Code/Codex CLI 等）：每工具输出限额（Codex `output_token_limit`）成为标配——单次工具输出过大撑爆宿主上下文是常见成本事故。
+
+### 变更清单（TDD：先红后绿）
+
+- `crates/pexus-bridge/src/lib.rs`：
+  1. `validate_mirror_headers` 三处 `-32600` → **`-32020 HeaderMismatchError`**（SEP 错误码分区）。
+  2. 新增 protocolVersion 校验：`_meta.io.modelcontextprotocol/protocolVersion` 不支持 → `-32022`（`server/discover` 例外，它本身是版本探测入口）。
+  3. 最终 wrap 统一为漏标 `resultType` 的分支补 `"complete"`（SEP-2322 全覆盖；`input_required` 分支不受影响）。
+  4. 新增 `MAX_TOOL_OUTPUT_BYTES = 256 KiB` + `truncate_tool_text()`：tools/call 文本输出超限按 UTF-8 字符边界截断并附双语 TRUNCATED 标记（含丢弃字节数）；`structuredContent` 不截断。
+  5. tools/call 结果 `_meta` 增加 `io.modelcontextprotocol/serverInfo`。
+- `crates/pexus-core/src/catalog.rs`：`visible_tools` 输出按工具名确定性排序（修复 HashMap 迭代序漂移）。
+- `scripts/ui-verify/transport_http.py`：镜像头不一致期望改 `-32020`。
+- `ui/src/app.js`：注释同步。
+- `Cargo.toml`：workspace 版本 0.11.0 → 0.12.0。
+
+### 测试
+
+- bridge 27→**32/32**（新增：`header_mismatch_uses_dedicated_error_code`、`unsupported_protocol_version_returns_32022`、`tools_call_error_result_carries_result_type`、`large_tool_output_is_truncated`、`tools_call_result_meta_carries_server_info`）。
+- core 34→**35/35**（新增：`visible_tools_are_deterministically_sorted`）。
+- 全 workspace 51 个套件 0 失败；stdio 端到端 **11/11**；HTTP 端到端 **16/16**。
+
+### 未采纳项
+
+- **`x-mcp-header`（SEP-2243 自定义头透传）**：允许工具参数注入任意 HTTP 头，与"工具结果不可信"边界冲突，供应链最小面原则下不实现。
+- **`-32002`→`-32602` resource not found 重编**：本服务器未实现 resources 端点，无适用场景。
+- **`subscriptions/listen`**：无服务端到客户端变更通知需求（tools/list 已有 definitionsHash 漂移检测替代），暂缓。
+- **tasks 扩展（SEP-2663）**：subagents 已用自有句柄模型，迁移收益低。
+
+**验收**：clippy 除既有 pty.c 环境警告外无新告警；`cargo fmt` 通过；密钥扫描通过；commit + tag v0.12.0 + GitHub Release。
