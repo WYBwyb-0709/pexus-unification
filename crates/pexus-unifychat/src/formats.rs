@@ -810,9 +810,15 @@ fn timestamp(v: &Value, keys: &[&str]) -> Option<i64> {
                 return Some(normalize_epoch(n));
             }
             if let Some(n) = value.as_u64() {
-                return Some(normalize_epoch(n as i64));
+                // [v0.14.0 Medium] u64→i64 回绕：u64::MAX 会变成 -1000ms。
+                return i64::try_from(n).ok().map(normalize_epoch);
             }
             if let Some(f) = value.as_f64() {
+                // [v0.14.0 Medium] NaN/Inf/越界 f64 as i64 是饱和转换，
+                // 1e300 → i64::MAX 污染时间线；明确拒绝非有限/越界值。
+                if !f.is_finite() || f < i64::MIN as f64 || f > i64::MAX as f64 {
+                    return None;
+                }
                 return Some(normalize_epoch(f as i64));
             }
             if let Some(s) = value.as_str() {
@@ -1334,6 +1340,24 @@ mod tests {
     }
 
     /// 上游 opencode.rs:114-122 / ts_to_ms_v：阈值 1e12（> 1e12 视为毫秒）。
+    #[test]
+    /// [v0.14.0 Medium] u64 as i64 回绕、f64 NaN/Inf 未检：
+    /// u64::MAX → -1000ms，1e300 → i64::MAX，污染导入会话时间线。
+    #[test]
+    fn timestamp_rejects_overflow_and_nonfinite() {
+        assert_eq!(timestamp(&serde_json::json!({"t": u64::MAX}), &["t"]), None);
+        assert_eq!(
+            timestamp(&serde_json::json!({"t": (i64::MAX as u64) + 1}), &["t"]),
+            None
+        );
+        assert_eq!(timestamp(&serde_json::json!({"t": f64::NAN}), &["t"]), None);
+        assert_eq!(
+            timestamp(&serde_json::json!({"t": f64::INFINITY}), &["t"]),
+            None
+        );
+        assert!(timestamp(&serde_json::json!({"t": 1700000000000i64}), &["t"]).is_some());
+    }
+
     #[test]
     fn golden_epoch_threshold_1e12() {
         assert_eq!(normalize_epoch(999_999_999_999), 999_999_999_999_000);

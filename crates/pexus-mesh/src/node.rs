@@ -65,6 +65,10 @@ impl Default for MeshConfig {
 /// 防止持续收消息导致内存与 inbox.json 无界增长。
 const MAX_MESSAGES: usize = 10_000;
 
+/// [v0.14.0 Medium] 会话索引容量上限：恶意 relay 持续推送不同新公钥，
+/// 每个新 from 建一条会话，与 inbox 一起无界增长。
+const MAX_CONVERSATIONS: usize = 1_000;
+
 /// 统一消息节点。
 pub struct MeshNode {
     identity: Arc<Identity>,
@@ -404,6 +408,16 @@ impl MeshNode {
                 last_preview: truncate(plaintext, 40),
             });
         }
+        // [v0.14.0] 会话索引有界：淘汰最旧会话（按 last_ts）。
+        let excess = convs.len().saturating_sub(MAX_CONVERSATIONS);
+        if excess > 0 {
+            let mut oldest: Vec<(i64, String)> =
+                convs.iter().map(|c| (c.last_ts, c.peer.clone())).collect();
+            oldest.sort_unstable();
+            for (_, peer) in oldest.into_iter().take(excess) {
+                convs.retain(|c| c.peer != peer);
+            }
+        }
         drop(convs);
         self.persist();
     }
@@ -446,6 +460,16 @@ impl MeshNode {
                     count: 1,
                     last_preview: preview,
                 });
+            }
+            // [v0.14.0] 会话索引有界：淘汰最旧会话。
+            let excess = convs.len().saturating_sub(MAX_CONVERSATIONS);
+            if excess > 0 {
+                let mut oldest: Vec<(i64, String)> =
+                    convs.iter().map(|c| (c.last_ts, c.peer.clone())).collect();
+                oldest.sort_unstable();
+                for (_, peer) in oldest.into_iter().take(excess) {
+                    convs.retain(|c| c.peer != peer);
+                }
             }
         }
         // 收件箱存明文供 UI 直接展示（持久化到 cache/mesh/inbox.json，不入因果账本）。
@@ -605,6 +629,27 @@ mod tests {
         assert!(
             node_b.messages(None).len() <= MAX_MESSAGES,
             "收件箱必须有容量上限"
+        );
+    }
+
+    /// [v0.14.0 Medium] conversations 无容量上限（上一轮只修了 inbox）：
+    /// 恶意 relay 推不同新公钥的合法消息，每个新 from 建一条会话，
+    /// 内存与 inbox.json 无限增长。
+    #[tokio::test]
+    async fn conversations_are_bounded() {
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let node_b = MeshNode::new(b, MeshConfig::default());
+        let sender = MeshNode::new(a, MeshConfig::default());
+        for i in 0..(MAX_CONVERSATIONS + 10) {
+            let msg = sender
+                .compose(&node_b.npub(), &format!("conv-{i}"))
+                .unwrap();
+            node_b.receive(msg).unwrap();
+        }
+        assert!(
+            node_b.conversations().len() <= MAX_CONVERSATIONS,
+            "会话索引必须有容量上限"
         );
     }
 

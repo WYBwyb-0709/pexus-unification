@@ -194,18 +194,42 @@ impl PolicyRule {
 }
 
 /// 轻量 glob 匹配：`*` 匹配任意字符，`?` 匹配单字符。
+/// [v0.14.0 Medium] 迭代 DP 版 glob 匹配（与 mirror 同款加固）：
+/// 递归版在长 pattern+text 下指数回溯并可栈溢出（DoS）。
+/// 超长输入 fail-closed 返回 false；权限模式长度远低于 4096。
 pub fn glob_match(pattern: &str, text: &str) -> bool {
-    fn inner(p: &[u8], t: &[u8]) -> bool {
-        if p.is_empty() {
-            return t.is_empty();
-        }
-        match p[0] {
-            b'*' => inner(&p[1..], t) || (!t.is_empty() && inner(p, &t[1..])),
-            b'?' => !t.is_empty() && inner(&p[1..], &t[1..]),
-            c => !t.is_empty() && c == t[0] && inner(&p[1..], &t[1..]),
-        }
+    const MAX_LEN: usize = 4096;
+    if pattern.len() > MAX_LEN || text.len() > MAX_LEN {
+        return false;
     }
-    inner(pattern.as_bytes(), text.as_bytes())
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    // dp[j] = p[..i] 是否匹配 t[..j]；滚动数组 O(n) 空间、O(m*n) 时间。
+    let mut dp = vec![false; t.len() + 1];
+    dp[0] = true;
+    for &ch in p {
+        let mut next = vec![false; t.len() + 1];
+        match ch {
+            b'*' => {
+                next[0] = dp[0];
+                for j in 1..=t.len() {
+                    next[j] = dp[j] || next[j - 1];
+                }
+            }
+            b'?' => {
+                for j in 1..=t.len() {
+                    next[j] = dp[j - 1];
+                }
+            }
+            c => {
+                for j in 1..=t.len() {
+                    next[j] = dp[j - 1] && t[j - 1] == c;
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[t.len()]
 }
 
 /// 审批请求（Policy 的 Ask 决策转交 Ask 服务）。
@@ -254,6 +278,19 @@ mod tests {
         assert!(glob_match("fs:read:*", "fs:read:${workspace_root}"));
         assert!(glob_match("remote:ssh:*", "remote:ssh:dev-box"));
         assert!(!glob_match("fs:read:*", "fs:write:/tmp"));
+    }
+
+    /// [v0.14.0 Medium] policy 的 glob_match 递归无上限，与 mirror 同款
+    /// 曾修过：长 pattern+text 触发指数回溯与栈溢出（DoS）。
+    #[test]
+    fn glob_match_is_bounded_and_fail_closed() {
+        let huge = "a".repeat(5000);
+        assert!(!glob_match(&huge, &huge), "超长输入应 fail-closed");
+        assert!(!glob_match("fs:read:*", &huge.repeat(2)));
+        // 正常语义不变。
+        assert!(glob_match("a*b", "axxxb"));
+        assert!(glob_match("a?b", "acb"));
+        assert!(!glob_match("a?b", "acccb"));
     }
 
     #[test]

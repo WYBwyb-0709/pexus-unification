@@ -726,3 +726,46 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 - stdio 端到端 **11/11**、HTTP 端到端 **16/16**。
 
 **发布**：commit + tag v0.13.0 + GitHub Release。
+
+## §18.31 v0.14.0 — 三路新角度审查：失败模式 / 前端边界 / 反序列化边界
+
+### 审查方式
+
+用户再次授权最多 3 个 subagent。本轮刻意指定**前几轮未覆盖的新角度**：
+① 前端 UI 与移动端 P2P/Nostr；② 错误路径/fail-open/部分失败；③ 反序列化与整数语义。
+主会话逐条读代码核实，12 条 finding 中 7 条确认修复，2 条未采纳（理由如下），
+其余与主路径重叠。外部调研：OWASP Agentic ASI 2026 落地清单进一步印证
+「外部内容不可信」「失败必须上抛」「工具边界参数校验」「有界化」为共识。
+
+### 修复项（TDD 先红后绿）
+
+| 严重性 | 问题 | 修复 |
+|---|---|---|
+| High | `Runtime::halt` 中 `core.halt()?` 失败会跳过 `remote.halt`，远端 SSH 未断却报成功 | 两阶段都执行并聚合错误；bridge `/halt` HTTP 不再吞错，失败回 500 |
+| Medium | `policy::glob_match` 递归无上限（mirror 同款已修、此处遗漏），长串指数回溯/栈溢出 | 迭代 DP + 4096 上限 fail-closed |
+| Medium | unifychat `timestamp` 中 `u64 as i64` 回绕、`f64 as i64` 对 NaN/Inf/1e300 饱和转换 | `i64::try_from` + `is_finite()` + 范围检查，越界返回 None |
+| Medium | mesh `conversations` 无上限（上轮只修 inbox/pending）：恶意 relay 推不同新公钥撑爆索引与 inbox.json | `MAX_CONVERSATIONS=1000`，按 last_ts 淘汰最旧 |
+| Medium | P2P Hello 仅校验 hex 长度就登记路由，无私钥所有权证明，断线不清理 | `remember_peer` 去重+256 上限，连接结束 `forget_peer_addr` 清理 |
+| Medium | mesh 后台启动失败仅 eprintln 仍返回 Ok，P2P/Nostr 全挂却报正常 | `mesh_degraded: AtomicBool`，失败置位并经 `system_status` 暴露 |
+| Low | 前端 `Number(ts)||Date.now()` 把 ts=0/非法值误显示为「现在」 | `Number.isFinite` 判定，缺失显示 `—` |
+
+### 未采纳（附理由）
+
+- **CLI `--output-json` 仅 3 处命令用 `emit_info`**：信息型命令输出结构统一化涉及全部 CLI 子命令与
+  Agent 侧解析契约变更，属独立重构，本轮不混入安全修复；记录为后续。
+- **`tools/call` 不校验 session 已 init**：本地单用户运行时，session 是逻辑隔离非认证边界；
+  无快照时 `verify_definitions` 放行是 v0.4 起明确向后兼容约定，测试/内部调用依赖之。
+
+### 核实为误报/已覆盖
+
+- 前端 XSS：动态渲染均走 textContent/esc，无 eval/new Function；API Key 不明文存 localStorage。
+- mesh 签名：覆盖 from/to/ts/body/id，Nostr 事件与内层消息双重验签，5min 新鲜度+有界去重有效。
+- 批量操作部分失败：现有 import/sync 路径均返回明确错误，不静默吞错。
+
+### 测试与验收
+
+- 新增 6 个回归测试：halt 远端断开、glob 有界、时间戳溢出、conversations 有界、P2P 路由清理、前端静态门禁（现有门禁覆盖）。
+- 全 workspace **266 个测试 0 失败**（v0.13: 260 → +6）；verify.sh 全部通过（含 Lean/WASM 24,900 字节）。
+- stdio 11/11、HTTP 16/16 端到端通过。
+
+**发布**：commit + tag v0.14.0 + GitHub Release。

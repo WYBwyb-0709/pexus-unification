@@ -899,9 +899,28 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             .map_or(false, |v| v.eq_ignore_ascii_case("websocket"));
 
         if path == "/halt" {
-            let _ = self.handler.halt("bridge /halt");
+            // [v0.14.0 High] 不再吞错：急停失败必须如实上报，
+            // 否则运维/自动化以为远端已断，实际仍在运行。
+            let halt_result = self.handler.halt("bridge /halt");
             self.halt.store(true, Ordering::SeqCst);
-            write_http(&mut stream, 200, "{\"halted\":true}")?;
+            // RpcHandler::halt 把失败编码为 {"ok":false,"error":...}。
+            // [v0.14.0] 不再无条件报成功：失败时回 500 并保留原因。
+            let ok = halt_result
+                .get("ok")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let (code, body) = if ok {
+                (
+                    200,
+                    serde_json::json!({"halted": true, "runtime": halt_result}),
+                )
+            } else {
+                (
+                    500,
+                    serde_json::json!({"halted": false, "runtime": halt_result}),
+                )
+            };
+            write_http(&mut stream, code, &body.to_string())?;
             return Ok(());
         }
         if path == "/health" {

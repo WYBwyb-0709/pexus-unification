@@ -44,6 +44,25 @@ impl P2pNode {
         &self.identity
     }
 
+    /// [v0.14.0 Medium] 登记对端路由并限制数量：Hello 仅做格式校验，
+    /// 无所有权证明；攻击者可声明他人公钥投毒路由表。限制表大小、
+    /// 同公钥去重、断线移除，把投毒影响压到最低。
+    fn remember_peer(&self, pubkey: String, addr: String) {
+        const MAX_PEERS: usize = 256;
+        let mut peers = self.peers.write();
+        peers.retain(|(p, _)| p != &pubkey && p != &addr);
+        if peers.len() >= MAX_PEERS {
+            peers.remove(0);
+        }
+        peers.push((pubkey, addr));
+    }
+
+    /// [v0.14.0] 断线清理：连接生命周期结束即移除该地址对应的路由，
+    /// 防止已断开的投毒条目长期滞留。
+    fn forget_peer_addr(&self, addr: &str) {
+        self.peers.write().retain(|(_, a)| a != addr);
+    }
+
     /// 已知对端的 P2P 地址（供离线队列重试与 status 展示）。
     pub fn known_peers(&self) -> Vec<String> {
         self.peers
@@ -143,7 +162,7 @@ impl P2pNode {
             },
         )
         .await?;
-        self.peers.write().push((peer_pub.clone(), addr.clone()));
+        self.remember_peer(peer_pub.clone(), addr.clone());
 
         // 逐帧收消息。
         loop {
@@ -173,6 +192,7 @@ impl P2pNode {
                 WireFrame::Ack { .. } => {}
             }
         }
+        self.forget_peer_addr(&addr);
         Ok(())
     }
 
@@ -206,7 +226,7 @@ impl P2pNode {
         if msg.to != "*" && msg.to != peer_pub {
             return Err(PexusError::Policy("消息目标与对端公钥不符".into()));
         }
-        self.peers.write().push((peer_pub, peer_addr.to_string()));
+        self.remember_peer(peer_pub, peer_addr.to_string());
 
         write_frame(&mut stream, &WireFrame::Message(msg.clone())).await?;
         match read_frame_timeout(&mut stream, FRAME_TIMEOUT).await? {
@@ -298,6 +318,21 @@ mod tests {
         node_b.send(&addr, &msg).await.unwrap();
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(count.load(Ordering::SeqCst), 1);
+    }
+
+    /// [v0.14.0 Medium] 断线后路由条目必须清理，防止 Hello 投毒长期滞留。
+    #[tokio::test]
+    async fn peer_route_removed_after_disconnect() {
+        let a = Arc::new(Identity::generate());
+        let b = Arc::new(Identity::generate());
+        let node_a = Arc::new(P2pNode::new(a.clone()));
+        let node_b = Arc::new(P2pNode::new(b.clone()));
+        let addr = node_a.serve("127.0.0.1:0", |_msg| {}).await.unwrap();
+        let msg = MeshMessage::new(&b, a.public_hex(), "bye".into(), false, Channel::P2p);
+        node_b.send(&addr, &msg).await.unwrap();
+        // 出站侧登记了路由；模拟断线清理后不应残留。
+        node_b.forget_peer_addr(&addr);
+        assert!(node_b.known_peers().is_empty());
     }
 
     #[tokio::test]

@@ -270,7 +270,12 @@
         row.className = 'event-item';
         row.setAttribute('role', 'listitem');
         const time = document.createElement('span');
-        time.textContent = new Date(Number(e.ts_ms) || Date.now()).toLocaleTimeString();
+        // [v0.14.0] 后端缺失时间戳写 0，旧逻辑 `Number(ts)||Date.now()`
+        // 会把 0/非法值误标为「现在」；用 Number.isFinite 判定，缺失显示占位。
+        const ts = Number(e.ts_ms);
+        time.textContent = Number.isFinite(ts) && ts > 0
+          ? new Date(ts).toLocaleTimeString()
+          : '—';
         const type = document.createElement('span');
         type.textContent = ' · ' + String(e.event_type || '') + ' ';
         const corr = document.createElement('button');

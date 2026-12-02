@@ -47,6 +47,9 @@ pub struct PexusRuntime {
     pub key_provider: SharedKeyProvider,
     executors: RwLock<BTreeMap<String, ToolExecutor>>,
     sessions: RwLock<BTreeSet<String>>,
+    /// [v0.14.0 Medium] mesh（P2P/Nostr）后台启动失败标记：
+    /// 旧实现仅 eprintln 仍返回 Ok(runtime)，上层误以为全功能正常。
+    mesh_degraded: std::sync::atomic::AtomicBool,
 }
 
 /// Ask → Policy 审批通道适配器。
@@ -288,6 +291,7 @@ impl PexusRuntime {
             key_provider,
             executors: RwLock::new(BTreeMap::new()),
             sessions: RwLock::new(BTreeSet::new()),
+            mesh_degraded: std::sync::atomic::AtomicBool::new(false),
         });
 
         core.set_policy(runtime.policy.clone());
@@ -326,10 +330,25 @@ impl PexusRuntime {
         match spawned {
             Ok(_) => match mesh_started_rx.recv() {
                 Ok(Ok(())) => {}
-                Ok(Err(e)) => eprintln!("[pexus] mesh 启动失败: {e}"),
-                Err(_) => eprintln!("[pexus] mesh 启动线程提前退出"),
+                Ok(Err(e)) => {
+                    eprintln!("[pexus] mesh 启动失败: {e}");
+                    runtime
+                        .mesh_degraded
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Err(_) => {
+                    eprintln!("[pexus] mesh 启动线程提前退出");
+                    runtime
+                        .mesh_degraded
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
             },
-            Err(e) => eprintln!("[pexus] mesh 启动线程创建失败: {e}"),
+            Err(e) => {
+                eprintln!("[pexus] mesh 启动线程创建失败: {e}");
+                runtime
+                    .mesh_degraded
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
         }
 
         Ok(runtime)
@@ -616,12 +635,22 @@ impl PexusRuntime {
         }
     }
 
-    /// 全局急停。
+    /// 全局急停。[v0.14.0 High] 两个阶段都必须执行：旧实现 core.halt 写账本
+    /// 失败（? 提前返回）会跳过 remote.halt，导致远端 SSH 未断却上报成功。
+    /// 现在两阶段都执行并聚合错误，确保急停副作用完整。
     pub fn halt(&self, reason: &str) -> Result<()> {
-        self.core.halt(reason)?;
         let ctx = CausationContext::default();
-        self.remote.halt(&ctx)?;
-        Ok(())
+        let core_result = self.core.halt(reason);
+        // 无论账本写入是否成功，都必须断开所有远端会话。
+        let remote_result = self.remote.halt(&ctx);
+        match (core_result, remote_result) {
+            (Ok(()), Ok(_)) => Ok(()),
+            (Err(e), Ok(_)) => Err(e),
+            (Ok(()), Err(e)) => Err(e),
+            (Err(core_err), Err(remote_err)) => Err(PexusError::Contract(format!(
+                "急停部分失败: 账本={core_err}; 远端={remote_err}"
+            ))),
+        }
     }
 
     pub fn resume(&self) {
@@ -806,6 +835,8 @@ impl RpcHandler for PexusRuntime {
             "tools": self.core.catalog.visible_tools("ui", Mode::Standard).len(),
             "unifychat": self.unifychat.status(),
             "mesh": self.mesh.status(),
+            // [v0.14.0] 后台启动失败不再静默：上层可据 degraded 显示降级提示。
+            "mesh_degraded": self.mesh_degraded.load(std::sync::atomic::Ordering::SeqCst),
         })
     }
 
@@ -922,6 +953,40 @@ mod tests {
         RuntimeConfig::new(
             std::env::temp_dir().join(format!("px-runtime-{}", pexus_types::new_id())),
         )
+    }
+
+    /// [v0.14.0 High] halt 两阶段：core.halt 写账本失败（? 提前返回）会
+    /// 跳过 remote.halt，导致远端 SSH 未断却可能上报成功。
+    /// 原因含 `sk-` 会触发账本 assert_no_secrets 拒写。
+    #[test]
+    fn halt_still_disconnects_remote_when_ledger_write_fails() {
+        let rt = PexusRuntime::new(cfg()).unwrap();
+        // 先建立一条远端连接（MockTransport 下 ensure_connected 记录连接）。
+        let target = pexus_types::external::RemoteTarget {
+            id: "halt-test".into(),
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            auth_method: "key".into(),
+            key_ref: Some("keyring://x".into()),
+            known_hosts: String::new(),
+            strict_host_key: false,
+            allowed_commands: vec!["ls".into()],
+            allow_agent_forwarding: false,
+            allow_port_forwarding: false,
+            workspace_root: "/w".into(),
+            sync_ledger: false,
+        };
+        rt.remote.add_target(target).unwrap();
+        let ctx = CausationContext::default();
+        rt.remote.exec("halt-test", "ls", None, 1000, &ctx).unwrap();
+        // 账本写入被拒（reason 含 sk-），但 remote.halt 仍须执行并报告错误。
+        let result = rt.halt("sk-secret-should-be-redacted");
+        assert!(result.is_err(), "账本写入失败必须反映给调用方");
+        assert!(
+            rt.remote.halt(&ctx).unwrap() == 0,
+            "remote.halt 应已先执行断开"
+        );
     }
 
     #[test]
