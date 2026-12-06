@@ -47,6 +47,10 @@ pub trait RpcHandler: Send + Sync {
     fn subagents_list(&self) -> Vec<serde_json::Value> {
         Vec::new()
     }
+    /// [v0.15.0] 显式刷新会话定义基线；默认实现保持向后兼容。
+    fn refresh_session(&self, _session: &str) -> pexus_types::Result<()> {
+        Err(PexusError::NotFound("会话刷新不可用".into()))
+    }
     fn subagents_spawn(
         &self,
         _spec: &SubagentSpec,
@@ -537,6 +541,24 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                 serde_json::json!({"subagents": self.handler.subagents_list()})
             }
             "subagents/spawn" => {
+                // [v0.15.0 Medium] spawn 纳入失控循环检测：同 session+correlation
+                // 重发不得重复 spawn 与重复写 SubagentSpawn 事件。
+                if self.note_tool_call(&session, &correlation, "subagents/spawn", &params) {
+                    return serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": {
+                            "resultType": "complete",
+                            "content": [{"type":"text","text":"检测到重复 spawn 循环，已阻断"}],
+                            "isError": true,
+                            "error": actionable_error(
+                                "LOOP_DETECTED",
+                                &format!("subagents/spawn 在本次因果链内重复超过 {} 次", self.loop_threshold),
+                                "subagents/spawn",
+                            ),
+                            "correlation_id": correlation,
+                        },
+                    });
+                }
                 let task = params
                     .get("task")
                     .and_then(|t| t.as_str())
@@ -580,6 +602,18 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             "model/providers" => self.handler.model_providers(),
             "auth/status" => self.handler.auth_status(),
             "system/status" => self.handler.system_status(),
+            // [v0.15.0 Medium] 定义漂移后暴露显式刷新（重新审批）入口。
+            "session/refresh" => match self.handler.refresh_session(&session) {
+                Ok(()) => serde_json::json!({
+                    "resultType": "complete", "refreshed": true,
+                    "session": session, "correlation_id": correlation,
+                }),
+                Err(e) => serde_json::json!({
+                    "resultType": "complete", "isError": true,
+                    "content": [{"type":"text","text":e.to_string()}],
+                    "correlation_id": correlation,
+                }),
+            },
             "ledger/query" => {
                 let session = params
                     .get("session")
@@ -2078,6 +2112,56 @@ mod tests {
 
     /// [v0.9.0 回归] clear_loop_counts 用精确前缀匹配：correlation="run-1"
     /// 不得误删 "run-10" 的计数（旧版 contains 子串匹配会误删）。
+    /// [v0.15.0 Medium] subagents/spawn 无循环检测：同 session+correlation+task
+    /// 重发/超时重试会重复 spawn 并重复写 SubagentSpawn 事件。
+    /// 修复：spawn 纳入与 tools/call 相同的失控循环检测。
+    #[test]
+    fn spawn_is_loop_protected() {
+        struct SpawnHandler;
+        impl RpcHandler for SpawnHandler {
+            fn list_tools(&self, _: Mode, _: &str) -> Vec<ToolDescriptor> {
+                vec![]
+            }
+            fn call_tool(
+                &self,
+                name: &str,
+                _: serde_json::Value,
+                _: &CausationContext,
+                _: Mode,
+            ) -> Result<ToolResult> {
+                Ok(ToolResult::success(serde_json::json!({"called": name})))
+            }
+            fn guide(&self, _: &str) -> String {
+                "guide".into()
+            }
+            fn set_mode(&self, _: &str, _: Mode, _: bool) -> Result<()> {
+                Ok(())
+            }
+            fn current_mode(&self, _: &str) -> Mode {
+                Mode::Standard
+            }
+            fn subagents_spawn(
+                &self,
+                spec: &SubagentSpec,
+                _: &CausationContext,
+            ) -> Result<serde_json::Value> {
+                Ok(serde_json::json!({"id": spec.task}))
+            }
+        }
+        let b = Bridge::new(Arc::new(SpawnHandler), None).with_loop_threshold(2);
+        let call = |corr: &str| {
+            b.handle(&serde_json::json!({
+                "jsonrpc":"2.0","id":1,"method":"subagents/spawn",
+                "params":{"task":"deploy","session":"s","correlation_id":corr}
+            }))
+        };
+        assert_ne!(call("r1")["result"]["isError"], true);
+        assert_ne!(call("r1")["result"]["isError"], true);
+        let third = call("r1");
+        assert_eq!(third["result"]["isError"], true);
+        assert_eq!(third["result"]["error"]["code"], "LOOP_DETECTED");
+    }
+
     #[test]
     fn clear_loop_counts_is_exact_not_substring() {
         let b = Bridge::new(Arc::new(MockHandler), None).with_loop_threshold(2);

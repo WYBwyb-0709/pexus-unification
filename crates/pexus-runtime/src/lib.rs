@@ -469,6 +469,12 @@ impl PexusRuntime {
         self.sessions.write().remove(session);
     }
 
+    /// [v0.15.0 Medium] 显式刷新会话定义基线（重新审批语义）。
+    /// 此前 refresh_snapshot 仅存在于内部方法，定义漂移后无恢复路径。
+    pub fn refresh_session(&self, session: &str) -> Result<()> {
+        self.core.refresh_session(session)
+    }
+
     pub fn sessions(&self) -> Vec<String> {
         self.sessions.read().iter().cloned().collect()
     }
@@ -523,8 +529,22 @@ impl PexusRuntime {
             .get(name)
             .cloned()
             .ok_or_else(|| PexusError::NotFound(format!("工具执行器未注册: {name}")))?;
-        let output = executor(&event.payload["arguments"], ctx, self);
-        let result = match output {
+        // [v0.15.0 High] 执行器 panic 未捕获会穿透 handle() 杀死整个 stdio
+        // 服务，且本 correlation 在账本零痕迹。catch_unwind 转为失败结果并落账。
+        let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            executor(&event.payload["arguments"], ctx, self)
+        }))
+        .unwrap_or_else(|payload| {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown".into()
+            };
+            Err(PexusError::Contract(format!("工具执行器 panic: {msg}")))
+        });
+        let mut result = match output {
             Ok(value) => ToolResult {
                 ok: true,
                 content: value,
@@ -552,7 +572,13 @@ impl PexusRuntime {
         event.payload["arguments"] =
             pexus_types::events::ledger_safe_view(&event.payload["arguments"]);
         event.payload["result"] = pexus_types::events::ledger_safe_view(&event.payload["result"]);
-        self.core.commit_event(event)?;
+        // [v0.15.0 High] commit 失败时工具已执行（副作用已发生）：
+        // 不得整体返回 Err——客户端按失败重试会重复副作用。
+        // 结果照常返回并标注审计降级，由运维通过日志/账本告警补救。
+        if let Err(e) = self.core.commit_event(event) {
+            eprintln!("[pexus-runtime] 账本提交失败（审计降级）: {e}");
+            result.error = Some(format!("工具已执行，但账本审计降级: {e}"));
+        }
         Ok(result)
     }
 
@@ -765,6 +791,10 @@ impl RpcHandler for PexusRuntime {
         // 父权限为空：子 agent 不得获得任何超出调用者的能力。
         let handle = self.subagents.spawn(spec.clone(), ctx, &[])?;
         serde_json::to_value(handle).map_err(|e| PexusError::Serialization(e.to_string()))
+    }
+
+    fn refresh_session(&self, session: &str) -> Result<()> {
+        PexusRuntime::refresh_session(self, session)
     }
 
     fn unifychat_status(&self) -> serde_json::Value {
@@ -987,6 +1017,109 @@ mod tests {
             rt.remote.halt(&ctx).unwrap() == 0,
             "remote.halt 应已先执行断开"
         );
+    }
+
+    /// [v0.15.0 High] 执行器 panic 未捕获：stdio 服务被杀死且账本零痕迹。
+    /// 修复：catch_unwind 包裹，panic 转失败 ToolResult 并照常落账。
+    #[test]
+    fn executor_panic_is_contained_and_recorded() {
+        let rt = PexusRuntime::new(cfg()).unwrap();
+        rt.init_session("s1").unwrap();
+        // "echo" 是内置可见工具；覆盖其执行器为 panic。
+        rt.register_executor("echo", |_, _, _| panic!("boom!"));
+        let ctx = CausationContext::root("s1", Mode::Standard);
+        let r = rt
+            .call_tool(
+                "echo",
+                serde_json::json!({"text": "x"}),
+                &ctx,
+                Mode::Standard,
+            )
+            .expect("panic 必须被捕获，不得穿透到调用方");
+        assert!(!r.ok);
+        assert!(r.error.as_deref().unwrap_or("").contains("panic"));
+        // 账本仍记录 ToolCall 事件（数据链完整）。
+        let nodes = rt.ledger.query(&pexus_types::events::CausalQuery {
+            session: Some("s1".into()),
+            ..Default::default()
+        });
+        assert_eq!(nodes.len(), 1, "panic 事件必须入账");
+    }
+
+    /// [v0.15.0 High] commit 失败（参数键含敏感词触发 assert_no_secrets）时
+    /// 工具已执行、副作用已发生：把结果整体丢弃会让客户端按失败重试，
+    /// 造成重复副作用，且本次执行永久不入账。
+    /// 修复：结果仍返回调用方并标注审计降级。
+    #[test]
+    fn commit_failure_still_returns_tool_result() {
+        let config = cfg();
+        let ledger_root = config
+            .directories
+            .get(pexus_types::config::DirSymbol::LedgerRoot)
+            .unwrap()
+            .to_path_buf();
+        let rt = PexusRuntime::new(config).unwrap();
+        rt.init_session("s1").unwrap();
+        rt.register_executor("echo", |args, _, _| Ok(args.clone()));
+        // 让账本 append 失败：移除账本根目录（FileLock/File::open 均失败）。
+        std::fs::remove_dir_all(&ledger_root).unwrap();
+        let ctx = CausationContext::root("s1", Mode::Standard);
+        let r = rt
+            .call_tool(
+                "echo",
+                serde_json::json!({"text": "abc"}),
+                &ctx,
+                Mode::Standard,
+            )
+            .expect("已执行的结果不得因账本失败而丢弃");
+        assert!(r.ok);
+        assert!(
+            r.error.as_deref().unwrap_or("").contains("审计"),
+            "须标注审计降级"
+        );
+    }
+
+    /// [v0.15.0 Medium] drift 后无恢复入口：refresh_snapshot 无任何 RPC/运行时
+    /// 路径可达，旧会话工具调用永久失败。修复：暴露 refresh_session。
+    #[test]
+    fn session_refresh_recovers_from_definition_drift() {
+        let rt = PexusRuntime::new(cfg()).unwrap();
+        rt.init_session("s1").unwrap();
+        assert!(rt.core.catalog.verify_definitions("s1").is_ok());
+        // 定义变更 → drift。
+        rt.core.catalog.rebuild(vec![test_tool("t1")]);
+        assert!(
+            rt.core.catalog.verify_definitions("s1").is_err(),
+            "定义变更必须触发 drift 拒绝"
+        );
+        // 显式刷新（重新审批语义）→ 恢复。
+        rt.refresh_session("s1").unwrap();
+        assert!(rt.core.catalog.verify_definitions("s1").is_ok());
+    }
+
+    fn test_tool(name: &str) -> pexus_types::tool::ToolDescriptor {
+        use pexus_types::tool::{Reversibility, SideEffect, ToolSchema};
+        use pexus_types::Permission;
+        pexus_types::tool::ToolDescriptor {
+            name: name.into(),
+            plugin: "p".into(),
+            schema: ToolSchema {
+                name: name.into(),
+                description: format!("about {name}"),
+                parameters: serde_json::json!({}),
+                required: vec![],
+                when_to_use: None,
+                examples: vec![],
+                side_effect_hint: None,
+                source: None,
+            },
+            permissions: vec![Permission::new("fs:read:/w").unwrap()],
+            side_effect: SideEffect::Read,
+            reversibility: Reversibility::Full,
+            tags: vec![name.into()],
+            enabled: true,
+            core: false,
+        }
     }
 
     #[test]

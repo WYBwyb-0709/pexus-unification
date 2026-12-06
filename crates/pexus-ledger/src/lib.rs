@@ -216,10 +216,23 @@ impl Ledger {
             last_hash: String::new(),
         };
         if path.exists() {
-            let file = std::fs::File::open(&path)
-                .map_err(|e| PexusError::Io(format!("打开账本失败: {e}")))?;
-            for line in BufReader::new(file).lines() {
-                let line = line.map_err(|e| PexusError::Io(e.to_string()))?;
+            // [v0.15.0 Medium] 崩溃撕裂写会留下无换行的残缺尾行：仅容忍末行
+            // 残缺（丢弃并告警），中间行损坏仍严格报错（不吞真实篡改）。
+            let raw =
+                std::fs::read(&path).map_err(|e| PexusError::Io(format!("读取账本失败: {e}")))?;
+            let content = String::from_utf8_lossy(&raw);
+            let mut lines: Vec<&str> = content.lines().collect();
+            if !content.ends_with('\n') {
+                if let Some(tail) = lines.pop() {
+                    if !tail.trim().is_empty() {
+                        eprintln!(
+                            "[pexus-ledger] 检测到残缺尾行（疑似写入中断），已跳过：{} 字节",
+                            tail.len()
+                        );
+                    }
+                }
+            }
+            for line in lines {
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -237,12 +250,16 @@ impl Ledger {
                 state.events.push(event);
             }
         }
-        Ok(Arc::new(Self {
+        let ledger = Arc::new(Self {
             root,
             cipher,
             state: RwLock::new(state),
             retention: RwLock::new(RetentionPolicy::default()),
-        }))
+        });
+        // [v0.15.0 Medium] 加载完成后立即执行留存：历史文件可能超限，
+        // 旧实现要等下一次写入才收缩，stats/query 在此期间暴露全部事件。
+        ledger.enforce_retention()?;
+        Ok(ledger)
     }
 
     fn index_event(state: &mut LedgerState, event: &RawEvent) {
@@ -316,12 +333,20 @@ impl Ledger {
             .open(&path)
             .map_err(|e| PexusError::Io(format!("打开账本失败: {e}")))?;
         let disk_tail = Self::decrypt_last_hash(&self.cipher, &path)?;
+        // [v0.15.0 Low] 记录写入前长度：fsync 失败时回滚本次追加，
+        // 保证磁盘与内存一致，调用方按失败重试是安全的。
+        let start_len = file
+            .metadata()
+            .map_err(|e| PexusError::Io(e.to_string()))?
+            .len();
         // 以磁盘真实尾部为准（而非可能过期的内存 state.last_hash）。
         event.prev_hash = disk_tail;
-        event.hash = event_hash(&event.prev_hash, &event);
+        // [v0.15.0 High] ts_ms==0 的补齐必须在 hash 计算**之前**：
+        // 否则落盘 hash 基于旧值，重载时用真实 ts_ms 重算 → 链校验失败，账本拒载。
         if event.ts_ms == 0 {
             event.ts_ms = chrono::Utc::now().timestamp_millis();
         }
+        event.hash = event_hash(&event.prev_hash, &event);
         let plain =
             serde_json::to_vec(&event).map_err(|e| PexusError::Serialization(e.to_string()))?;
         let blob = self.cipher.encrypt(&plain)?;
@@ -329,8 +354,11 @@ impl Ledger {
             .map_err(|e| PexusError::Io(e.to_string()))?;
         file.write_all(b"\n")
             .map_err(|e| PexusError::Io(e.to_string()))?;
-        file.sync_data()
-            .map_err(|e| PexusError::Io(format!("账本 fsync 失败: {e}")))?;
+        if let Err(e) = file.sync_data() {
+            let _ = file.set_len(start_len);
+            let _ = std::fs::File::open(&path).and_then(|f| f.sync_all());
+            return Err(PexusError::Io(format!("账本 fsync 失败: {e}")));
+        }
         drop(file); // 释放文件句柄；_lock 在作用域结束时释放跨实例锁
         state.last_hash = event.hash.clone();
         Self::index_event(&mut state, &event);
@@ -481,6 +509,12 @@ impl Ledger {
             for (id, i) in pairs {
                 state.by_causation.insert(id, i);
             }
+            // [v0.15.0 Low] 同步清理已淘汰事件的墓碑/脱敏规则，
+            // 否则 stats 计数虚高且对不可达事件持有 stale 规则。
+            let retained: std::collections::BTreeSet<String> =
+                state.events.iter().map(|e| e.event_id.clone()).collect();
+            state.tombstones.retain(|id| retained.contains(id));
+            state.redactions.retain(|id, _| retained.contains(id));
         }
         Ok(())
     }
@@ -551,6 +585,106 @@ mod tests {
 
     /// [v0.13.0 High] LedgerWriter::append → append_inner 不调 enforce_retention：
     /// 通过 guard 写入的事件让内存索引无限增长（append_event 路径有留存）。
+    /// [v0.15.0 High] ts_ms==0 的补齐发生在 hash 计算之后：落盘 hash 基于旧值，
+    /// 重载时 verify_event_link 用真实 ts_ms 重算，与记录 hash 不一致 → 账本拒载。
+    #[test]
+    fn ts_ms_zero_event_reloads_with_intact_chain() {
+        let root = tmp();
+        let ledger = Ledger::open(&root).unwrap();
+        let mut e = RawEvent::new(
+            EventType::ToolCall,
+            "s1",
+            "c0",
+            serde_json::json!({"tool": "t"}),
+        );
+        e.ts_ms = 0;
+        ledger.append_event(e).unwrap();
+        // 重新打开必须成功且事件数一致（旧实现：Open 直接报链断裂）。
+        let reopened = Ledger::open(&root).unwrap();
+        assert_eq!(reopened.stats()["events"].as_u64().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// [v0.15.0 Medium] 崩溃留下半条记录（无换行残缺尾行）时 open 全盘失败，
+    /// 账本不可用。修复：仅容忍文件末尾残缺行，中间行仍严格报错。
+    #[test]
+    fn truncated_tail_line_is_skipped_but_middle_corruption_fails() {
+        let root = tmp();
+        let ledger = Ledger::open(&root).unwrap();
+        for i in 0..2 {
+            let mut e = RawEvent::new(
+                EventType::ToolCall,
+                "s1",
+                format!("c{i}"),
+                serde_json::json!({"i": i}),
+            );
+            e.ts_ms = 1_700_000_000_000 + i;
+            ledger.append_event(e).unwrap();
+        }
+        drop(ledger);
+        let path = root.join("raw.jsonl");
+        let content = std::fs::read(&path).unwrap();
+        // 模拟写入中途断电：砍掉最后 4 字节 → 残缺尾行（无换行）。
+        std::fs::write(&path, &content[..content.len() - 4]).unwrap();
+        let reopened = Ledger::open(&root).unwrap();
+        assert_eq!(reopened.stats()["events"].as_u64().unwrap(), 1);
+
+        // 中间行损坏仍必须严格失败（不吞真实篡改）。
+        let mut corrupted = content.clone();
+        corrupted[10] ^= 0xFF;
+        std::fs::write(&path, corrupted).unwrap();
+        assert!(Ledger::open(&root).is_err(), "中间行损坏必须报错");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// [v0.15.0 Low] 留存淘汰后 tombstones/redactions 残留（索引只重建 by_causation），
+    /// stats 计数虚高且对已淘汰事件仍持有墓碑/脱敏规则。
+    #[test]
+    fn retention_clears_stale_tombstones_and_redactions() {
+        let root = tmp();
+        let ledger = Ledger::open(&root).unwrap();
+        ledger
+            .append_event(RawEvent::new(
+                EventType::ToolCall,
+                "s1",
+                "c1",
+                serde_json::json!({"i": 1}),
+            ))
+            .unwrap();
+        let id = ledger.query(&CausalQuery {
+            session: Some("s1".into()),
+            ..Default::default()
+        })[0]
+            .event_id
+            .clone();
+        ledger.tombstone(&id, "test").unwrap();
+        ledger
+            .redact(
+                &id,
+                vec![RedactionRule {
+                    field: "sensitive".into(),
+                    replacement: "[REDACTED]".into(),
+                    pattern: None,
+                }],
+            )
+            .unwrap();
+        ledger.set_retention(RetentionPolicy {
+            max_events: 1,
+            ..RetentionPolicy::default()
+        });
+        ledger
+            .append_event(RawEvent::new(
+                EventType::ToolCall,
+                "s1",
+                "c2",
+                serde_json::json!({"i": 2}),
+            ))
+            .unwrap();
+        assert_eq!(ledger.stats()["tombstones"].as_u64().unwrap(), 0);
+        assert_eq!(ledger.stats()["redactions"].as_u64().unwrap(), 0);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn ledger_writer_append_enforces_retention() {
         let root = tmp();

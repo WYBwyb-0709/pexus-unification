@@ -73,7 +73,7 @@ impl MeshMessage {
         }
     }
 
-    fn canonical(from: &str, to: &str, ts: i64, body: &str, encrypted: bool) -> String {
+    pub(crate) fn canonical(from: &str, to: &str, ts: i64, body: &str, encrypted: bool) -> String {
         format!(
             "pexus-mesh/v1|{from}|{to}|{ts}|{}|{body}",
             if encrypted { "enc" } else { "plain" }

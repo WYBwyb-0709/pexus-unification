@@ -65,6 +65,47 @@ impl Default for MeshConfig {
 /// 防止持续收消息导致内存与 inbox.json 无界增长。
 const MAX_MESSAGES: usize = 10_000;
 
+/// [v0.15.0 Medium] 独立去重集合：去重不得依赖 inbox 本身——消息被容量
+/// 淘汰后，新鲜度窗口内的重放（relay 补投/重连）不得重复入库。
+/// 有界（FIFO 淘汰），跨重启持久化。
+const MAX_SEEN_IDS: usize = 20_000;
+
+#[derive(Default)]
+struct SeenIds {
+    set: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl SeenIds {
+    /// 返回 true 表示该 id 之前已见过（重复）。
+    fn contains(&self, id: &str) -> bool {
+        self.set.contains(id)
+    }
+
+    fn insert(&mut self, id: String) {
+        if self.set.insert(id.clone()) {
+            self.order.push_back(id);
+            while self.order.len() > MAX_SEEN_IDS {
+                if let Some(old) = self.order.pop_front() {
+                    self.set.remove(&old);
+                }
+            }
+        }
+    }
+
+    fn from_list(list: Vec<String>) -> Self {
+        let mut s = SeenIds::default();
+        for id in list {
+            s.insert(id);
+        }
+        s
+    }
+
+    fn to_list(&self) -> Vec<String> {
+        self.order.iter().cloned().collect()
+    }
+}
+
 /// [v0.14.0 Medium] 会话索引容量上限：恶意 relay 持续推送不同新公钥，
 /// 每个新 from 建一条会话，与 inbox 一起无界增长。
 const MAX_CONVERSATIONS: usize = 1_000;
@@ -81,6 +122,8 @@ pub struct MeshNode {
     conversations: RwLock<Vec<MeshConversation>>,
     /// 离线队列（P2P/Nostr 都失败时暂存，重连后重发）。
     pending: RwLock<VecDeque<MeshMessage>>,
+    /// [v0.15.0] 独立去重集合（有界、持久化）。
+    seen: RwLock<SeenIds>,
     /// 启动时的监听地址。
     bound_addr: RwLock<String>,
     /// 持久化路径（cache/mesh/inbox.json），None 表示纯内存（测试用）。
@@ -96,6 +139,9 @@ struct MeshStore {
     /// v0.2.0 及以前的 store 没有该字段，加载时按空队列兼容。
     #[serde(default)]
     pending: VecDeque<MeshMessage>,
+    /// [v0.15.0] 去重 id 快照（FIFO 序），重启后重放防护仍生效。
+    #[serde(default)]
+    seen: Vec<String>,
 }
 
 impl MeshNode {
@@ -119,12 +165,30 @@ impl MeshNode {
         let mut inbox = Vec::new();
         let mut conversations = Vec::new();
         let mut pending = VecDeque::new();
+        let mut seen = SeenIds::default();
         if let Some(path) = &store_path {
             if let Ok(s) = std::fs::read_to_string(path) {
-                if let Ok(store) = serde_json::from_str::<MeshStore>(&s) {
-                    inbox = store.inbox;
-                    conversations = store.conversations;
-                    pending = store.pending;
+                match serde_json::from_str::<MeshStore>(&s) {
+                    Ok(store) => {
+                        inbox = store.inbox;
+                        conversations = store.conversations;
+                        pending = store.pending;
+                        seen = SeenIds::from_list(store.seen);
+                    }
+                    Err(e) => {
+                        // [v0.15.0 High] 坏文件备份保留（磁盘满/旧版非原子写的
+                        // 半截文件），不得静默清空后被下次 persist 直接覆盖。
+                        let bak = path.with_extension("json.corrupt.bak");
+                        match std::fs::rename(path, &bak) {
+                            Ok(()) => eprintln!(
+                                "[pexus-mesh] store 损坏（{e}），已备份到 {}，从空载入",
+                                bak.display()
+                            ),
+                            Err(re) => {
+                                eprintln!("[pexus-mesh] store 损坏（{e}）且备份失败（{re}）")
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -136,6 +200,7 @@ impl MeshNode {
             inbox: RwLock::new(inbox),
             conversations: RwLock::new(conversations),
             pending: RwLock::new(pending),
+            seen: RwLock::new(seen),
             bound_addr: RwLock::new(String::new()),
             store_path,
             persist_lock: Mutex::new(()),
@@ -150,10 +215,19 @@ impl MeshNode {
             None => return,
         };
         let _guard = self.persist_lock.lock();
-        let store = MeshStore {
-            inbox: self.inbox.read().clone(),
-            conversations: self.conversations.read().clone(),
-            pending: self.pending.read().clone(),
+        // [v0.15.0 Low] 单一致快照：同时持有全部读锁，避免并发 receive
+        // 写出「会话已更新但消息未入 inbox」的撕裂快照。
+        let store = {
+            let inbox = self.inbox.read();
+            let conversations = self.conversations.read();
+            let pending = self.pending.read();
+            let seen = self.seen.read();
+            MeshStore {
+                inbox: inbox.clone(),
+                conversations: conversations.clone(),
+                pending: pending.clone(),
+                seen: seen.to_list(),
+            }
         };
         if let Some(parent) = path.parent() {
             if let Err(e) = std::fs::create_dir_all(parent) {
@@ -397,7 +471,7 @@ impl MeshNode {
         }
         let mut convs = self.conversations.write();
         if let Some(c) = convs.iter_mut().find(|c| c.peer == msg.to) {
-            c.last_ts = msg.ts;
+            c.last_ts = c.last_ts.max(msg.ts);
             c.count += 1;
             c.last_preview = truncate(plaintext, 40);
         } else {
@@ -440,6 +514,11 @@ impl MeshNode {
         if inbox.iter().any(|m| m.id == msg.id) {
             return Ok(());
         }
+        // [v0.15.0 Medium] 独立去重集合：消息被容量淘汰后，新鲜度窗口内
+        // 的重放不得重复入库（去重不得依赖 inbox 本身）。
+        if self.seen.read().contains(&msg.id) {
+            return Ok(());
+        }
         let plaintext = if msg.encrypted {
             let shared = shared_secret(&self.identity, &msg.from)?;
             decrypt_body(&shared, &msg.body)?
@@ -450,7 +529,7 @@ impl MeshNode {
         {
             let mut convs = self.conversations.write();
             if let Some(c) = convs.iter_mut().find(|c| c.peer == msg.from) {
-                c.last_ts = msg.ts;
+                c.last_ts = c.last_ts.max(msg.ts);
                 c.count += 1;
                 c.last_preview = preview.clone();
             } else {
@@ -476,6 +555,8 @@ impl MeshNode {
         let mut stored = msg;
         stored.body = plaintext;
         stored.encrypted = false;
+        // [v0.15.0] 登记独立去重集合（持久化、有界）。
+        self.seen.write().insert(stored.id.clone());
         inbox.push(stored);
         // [v0.13.0] 有界化：超限淘汰最旧消息，保持最近 MAX_MESSAGES 条。
         let excess = inbox.len().saturating_sub(MAX_MESSAGES);
@@ -583,7 +664,15 @@ impl MeshNode {
                     sent += 1;
                 }
             } else {
-                // 仍不可达：保留在队列中并落盘。
+                // [v0.15.0 Medium] 失败轮转到队尾：队首对端长期不可达时
+                // 不得饿死发往其他可达对端的消息。
+                let mut q = self.pending.write();
+                if q.front().map(|m| m.id.as_str()) == Some(msg.id.as_str()) {
+                    if let Some(m) = q.pop_front() {
+                        q.push_back(m);
+                    }
+                }
+                drop(q);
                 self.persist();
             }
         }
@@ -651,6 +740,127 @@ mod tests {
             node_b.conversations().len() <= MAX_CONVERSATIONS,
             "会话索引必须有容量上限"
         );
+    }
+
+    /// [v0.15.0 High] restore 遇畸形 JSON 静默清空全部数据，且下次 persist
+    /// 直接覆盖原文件——磁盘满留下的半截文件会毁掉全部历史。
+    /// 修复：加载失败时把坏文件重命名为 .corrupt.bak 保留证据。
+    #[tokio::test]
+    async fn corrupt_store_is_backed_up_not_discarded() {
+        let dir = std::env::temp_dir().join(format!("px-mesh-{}", pexus_types::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mesh.json");
+        std::fs::write(&path, "{corrupt-half-written").unwrap();
+        let _node = MeshNode::new_with_store(
+            Identity::generate(),
+            MeshConfig::default(),
+            Some(path.clone()),
+        );
+        let bak = dir.join("mesh.json.corrupt.bak");
+        assert!(bak.exists(), "畸形 store 文件必须备份保留，不得静默丢弃");
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            "{corrupt-half-written"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// [v0.15.0 Medium] flush_pending 队首阻塞：失败消息永远占据队首，
+    /// 后面发往可达对端的消息饿死。修复：失败轮转到队尾。
+    /// 用真实 P2P 监听观测「m2 被投递成功」——旧实现下 m2 永远轮不到。
+    #[tokio::test]
+    async fn flush_pending_rotates_failed_head() {
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let node_a = MeshNode::new(a, MeshConfig::default());
+        let node_b = Arc::new(MeshNode::new(b, MeshConfig::default()));
+        node_b.clone().start().await.unwrap();
+        let addr = node_b.listen_addr();
+        // 预热：P2P 成功一次，node_a 路由表登记 node_b。
+        node_a
+            .send(&node_b.npub(), "warmup", Some(&addr))
+            .await
+            .unwrap();
+        let unreachable = Identity::generate();
+        let m1 = node_a.compose(&unreachable.npub(), "m1").unwrap();
+        let m2 = node_a.compose(&node_b.npub(), "m2").unwrap();
+        let id1 = m1.id.clone();
+        node_a.enqueue_pending(m1);
+        node_a.enqueue_pending(m2);
+        let sent = node_a.flush_pending().await;
+        assert_eq!(sent, 1, "可达对端的消息必须投递成功");
+        let q = node_a.pending.read();
+        assert_eq!(q.len(), 1, "不可达消息保留在队列");
+        assert_eq!(q.front().unwrap().id, id1);
+        drop(q);
+        assert!(
+            node_b.messages(None).len() >= 2,
+            "warmup 与 m2 都应到达 node_b"
+        );
+    }
+
+    /// [v0.15.0 Medium] 去重集合就是 inbox 本身：消息被容量淘汰后，
+    /// 新鲜度窗口内的重放（relay 补投/重连）会重复入库。
+    /// 修复：独立的有界去重集合（持久化）。
+    #[tokio::test]
+    async fn seen_ids_survive_inbox_eviction() {
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let node_a = MeshNode::new(a, MeshConfig::default());
+        let node_b = MeshNode::new(b, MeshConfig::default());
+        let msg = node_a.compose(&node_b.npub(), "hello").unwrap();
+        node_b.receive(msg.clone()).unwrap();
+        node_b.receive(msg.clone()).unwrap();
+        assert_eq!(node_b.messages(None).len(), 1);
+        // 模拟容量淘汰：inbox 清空但去重集合仍持有该 id。
+        node_b.inbox.write().clear();
+        node_b.receive(msg).unwrap();
+        assert_eq!(node_b.messages(None).len(), 0, "去重不得依赖 inbox 本身");
+    }
+
+    /// [v0.15.0 Medium] 去重集合必须持久化：重启后（inbox 可能已被淘汰）
+    /// 新鲜度窗口内的重放不得重复入库。
+    #[tokio::test]
+    async fn seen_ids_persist_across_restart() {
+        let dir = std::env::temp_dir().join(format!("px-mesh-{}", pexus_types::new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("mesh.json");
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let node_a = MeshNode::new(a, MeshConfig::default());
+        let node_b = MeshNode::new_with_store(b.clone(), MeshConfig::default(), Some(path.clone()));
+        let msg = node_a.compose(&node_b.npub(), "hi").unwrap();
+        node_b.receive(msg.clone()).unwrap();
+        node_b.inbox.write().clear(); // 模拟淘汰
+        node_b.persist();
+        drop(node_b);
+        // 重启：store 已带 seen 集合（inbox 为空）。
+        let node_b2 = MeshNode::new_with_store(b, MeshConfig::default(), Some(path.clone()));
+        node_b2.receive(msg).unwrap();
+        assert_eq!(node_b2.messages(None).len(), 0, "重启后去重仍须生效");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// [v0.15.0 Low] conversation.last_ts 用发送方时钟直接覆盖：偏慢的
+    /// 发送方时钟令会话排序倒退，淘汰策略可能误删最新会话。
+    #[tokio::test]
+    async fn last_ts_never_regresses() {
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let node_a = MeshNode::new(a.clone(), MeshConfig::default());
+        let node_b = MeshNode::new(b, MeshConfig::default());
+        let m1 = node_a.compose(&node_b.npub(), "new").unwrap();
+        node_b.receive(m1).unwrap();
+        let ts1 = node_b.conversations()[0].last_ts;
+        let mut m2 = node_a.compose(&node_b.npub(), "old").unwrap();
+        m2.ts = ts1 - 60_000; // 偏慢 60s（新鲜度窗口内合法）
+                              // ts 参与 canonical/id/签名：修改后重签。
+        use sha2::Digest;
+        let canonical = MeshMessage::canonical(&m2.from, &m2.to, m2.ts, &m2.body, m2.encrypted);
+        m2.id = hex::encode(&sha2::Sha256::digest(canonical.as_bytes())[..16]);
+        m2.sig = a.sign(canonical.as_bytes());
+        node_b.receive(m2).unwrap();
+        assert!(node_b.conversations()[0].last_ts >= ts1, "last_ts 不得倒退");
     }
 
     #[tokio::test]

@@ -153,6 +153,14 @@ impl Core {
         Ok(())
     }
 
+    /// [v0.15.0 Medium] 显式刷新会话定义基线：与 init_session 使用同一
+    /// epoch 权威源（registry），避免漂移后无恢复路径。
+    pub fn refresh_session(&self, session: &str) -> Result<()> {
+        self.catalog
+            .refresh_snapshot(session, self.registry.epoch().0);
+        Ok(())
+    }
+
     pub fn close_session(&self, session: &str) {
         // [v0.13.0] 彻底清理会话目录/快照表，避免长生命周期无界增长。
         self.catalog.remove_session(session);

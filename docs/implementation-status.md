@@ -769,3 +769,68 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
 - stdio 11/11、HTTP 16/16 端到端通过。
 
 **发布**：commit + tag v0.14.0 + GitHub Release。
+
+## §18.32 v0.15.0 — 三路指定模型审查：数据链完整性与成功性
+
+### 审查方式
+
+用户指定模型路由（HY4 Free / GLM 5.3 Flash ×2），先查本地路由名确认
+`hy4flash-free` / `glm-5.3-flash`，三个 subagent 并行深审（账本哈希链 / mesh 投递 / 运行时状态机），
+本轮**不联网调研**，主会话逐条读代码核实。15 条 finding 中 13 条确认修复，2 条未采纳。
+指定模型路由全部按预期工作，无自动降级。
+
+### 修复项（TDD 先红后绿，13 项）
+
+**账本数据链（pexus-ledger）**
+
+1. **[High] ts_ms 补齐在 hash 之后**：`ts_ms=0` 事件落盘 hash 基于旧值，重载重算不一致 →
+   账本拒载、全链不可用。**修复**：先补 ts_ms 再算 hash。
+2. **[Medium] open 不执行留存**：历史超限文件加载后 stats/query 暴露全部事件，直到下次写入才收缩。
+   **修复**：构造后立刻 `enforce_retention()`。
+3. **[Medium] 畸形尾行零容忍**：断电留半条记录使 open 与 append 全盘失败。
+   **修复**：仅容忍文件末尾无换行的残缺行（告警跳过），中间行仍严格报错。
+4. **[Low] fsync 失败内存/磁盘撕裂**：磁盘已写完整行但内存未推进，运行期 replay 缺事件。
+   **修复**：fsync 失败时按写前长度回滚尾行。
+5. **[Low] 淘汰只重建 by_causation**：tombstones/redactions 残留，stats 虚高且 stale 规则堆积。
+   **修复**：按保留 id 同步过滤两个集合。
+
+**mesh 投递与持久化（pexus-mesh）**
+
+6. **[High] restore 静默丢弃畸形 JSON**：磁盘满半截文件被清空且下次 persist 直接覆盖。
+   **修复**：重命名为 `.json.corrupt.bak` 保留证据 + 告警后从空载入。
+7. **[Medium] flush_pending 队首阻塞**：不可达队首永远重试，后续可达消息饿死。
+   **修复**：失败消息轮转到队尾（真实 P2P 监听测试验证 m2 确被投递）。
+8. **[Medium] 去重依赖 inbox 本身**：容量淘汰后新鲜度窗口内重放重复入库。
+   **修复**：独立有界（20,000）去重集合 `SeenIds`，序列化进 MeshStore，重启后仍生效。
+9. **[Low] persist 三次独立读锁**：并发写入产生撕裂快照。
+   **修复**：同一临界区持有全部读锁构造一致快照。
+10. **[Low] last_ts 被发送方时钟直接覆盖**：偏慢时钟令会话排序倒退、淘汰误删。
+    **修复**：`c.last_ts = c.last_ts.max(msg.ts)`（两处）。
+
+**运行时与 RPC 数据链（pexus-runtime / pexus-core / pexus-bridge）**
+
+11. **[High] 执行器 panic 未捕获**：穿透 handle() 杀死 stdio 服务，correlation 账本零痕迹。
+    **修复**：`catch_unwind` 转失败 ToolResult 并照常落账。
+12. **[High] commit 失败丢结果**：工具已执行（副作用已发生）却整体返回 Err，客户端重试→重复副作用。
+    **修复**：结果照常返回并标注「账本审计降级」，日志告警补救。
+13. **[Medium] drift 无恢复入口**：`refresh_snapshot` 仅内部可见，错误文案要求「显式刷新」却无路径。
+    **修复**：`core.refresh_session` → `runtime.refresh_session` → RPC `session/refresh`
+    （与 init_session 共用 registry epoch 权威源）；`subagents/spawn` 纳入循环检测防重复副作用。
+
+### 未采纳（附理由）
+
+- **definitionsHash 不覆盖 registry 权限声明**：guard 在每次调用时实时从 registry 读取权限/enabled
+  （权威源），收紧立即生效、放宽仍受 catalog 可见性/schema 双重约束；把 registry 快照并入
+  defs hash 会与「rug pull 检测只看工具定义」语义混淆，列为后续独立设计。
+- **P2P 路由表重启后不持久化**：relay 兜底可用，路由表属 best-effort；持久化会引入过期地址
+  与身份轮换的失效清理复杂度，收益低于成本。
+
+### 测试与验收
+
+- 新增 12 个回归测试：账本 3、mesh 5、runtime 3、bridge 1。
+- 全 workspace **278 个测试 0 失败**（v0.14: 266 → +12）。
+- `verify.sh` 全部通过（含 Lean lake build、WASM 24,900 字节、GUI/PWA 静态门禁）。
+- stdio 端到端 **11/11**、HTTP 端到端 **16/16**；`session/refresh` 真实 RPC 探测返回
+  `refreshed:true, resultType:complete`。
+
+**发布**：commit + tag v0.15.0 + GitHub Release。
