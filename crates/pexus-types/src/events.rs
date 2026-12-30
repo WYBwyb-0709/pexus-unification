@@ -368,13 +368,13 @@ pub fn event_hash(prev_hash: &str, event: &RawEvent) -> String {
 /// `echo({"text":"sk-live-..."})` 或 `fs.read` 的文件内容因此明文入账，
 /// `ledger/query` 可回读。现增加**值级模式扫描**（即使键名无害），并保留键名检查。
 pub fn assert_no_secrets(payload: &serde_json::Value) -> Result<()> {
-    const SENSITIVE: &[&str] = &["api_key", "token", "password", "secret", "authorization"];
     fn walk(v: &serde_json::Value, path: &str) -> Result<()> {
         match v {
             serde_json::Value::Object(map) => {
                 for (k, val) in map {
-                    let key = k.to_ascii_lowercase();
-                    if SENSITIVE.iter().any(|s| key.contains(s)) {
+                    // [v0.16.0] 键名判定复用 is_sensitive_key，避免与
+                    // ledger_safe_view 的掩码逻辑各自维护一份清单而漂移。
+                    if is_sensitive_key(k) {
                         return Err(PexusError::Contract(format!(
                             "载荷字段疑似敏感值，必须先脱敏: {path}.{k}"
                         )));
@@ -461,6 +461,18 @@ pub fn contains_secret_value(s: &str) -> bool {
     false
 }
 
+/// 敏感键名判定：与 `assert_no_secrets` 共用同一份清单，避免两处语义漂移。
+///
+/// [v0.16.0 Medium] 键名本身命中敏感清单时，若只对**值**脱敏，键名仍会留在
+/// 账本载荷里 → `assert_no_secrets` 在提交前按键名误报 → 工具已执行但
+/// 账本提交失败（审计降级），数据链断裂。例：工具正常返回
+/// `{"access_token": "..."}` 即触发。
+pub fn is_sensitive_key(key: &str) -> bool {
+    const SENSITIVE: &[&str] = &["api_key", "token", "password", "secret", "authorization"];
+    let key = key.to_ascii_lowercase();
+    SENSITIVE.iter().any(|s| key.contains(s))
+}
+
 /// 生成账本安全的参数摘要：只保留键名、值类型与 12 位短哈希，绝不写入明文值。
 ///
 /// [v0.6.0 High] MCP 安全最佳实践：审计日志应避免存原始参数值（可能含密钥/PII）。
@@ -476,7 +488,17 @@ pub fn ledger_safe_view(value: &serde_json::Value) -> serde_json::Value {
             serde_json::Value::Object(map) => {
                 let mut out = serde_json::Map::new();
                 for (k, val) in map {
-                    out.insert(k.clone(), scrub(val));
+                    // [v0.16.0 Medium] 敏感键名一并掩码：只脱敏值而保留
+                    // "access_token" 这类键名，会让提交前的 assert_no_secrets
+                    // 按键名误报 → 工具已执行但账本提交失败（审计降级）。
+                    // 掩码后键名不含任何敏感子串（否则 assert_no_secrets 仍命中），
+                    // 但保留原键名的 12 位短哈希，审计仍可区分不同字段。
+                    let key = if is_sensitive_key(k) {
+                        format!("sensitive#{}", short_hash(k))
+                    } else {
+                        k.clone()
+                    };
+                    out.insert(key, scrub(val));
                 }
                 serde_json::Value::Object(out)
             }

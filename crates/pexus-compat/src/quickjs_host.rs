@@ -127,6 +127,10 @@ impl QuickJsHost {
         let timeout = Duration::from_millis(self.limits.wall_clock_ms);
         let proxy = self.proxy.clone();
         let source = transform_module(code);
+        // [v0.16.0 Medium] 能力门禁下沉到公共函数：旧实现把任意 api 字符串
+        // 原样交给 CapabilityProxy，HostLimits 声明的「无直接 FS/网络/子进程」
+        // 在生产宿主上形同虚设（process.spawn 等被禁能力可直通）。
+        let limits = self.limits.clone();
 
         let runtime = Runtime::new()
             .map_err(|e| PexusError::External(format!("创建 QuickJS runtime 失败: {e}")))?;
@@ -144,6 +148,10 @@ impl QuickJsHost {
                 move |call_api: String, args_json: String| -> String {
                     let parsed: serde_json::Value =
                         serde_json::from_str(&args_json).unwrap_or(serde_json::Value::Null);
+                    // 门禁与 IsolatedJsHost 共用同一份判定。
+                    if let Err(e) = crate::enforce_host_capability(&call_api, &limits) {
+                        return serde_json::json!({"__error": e.to_string()}).to_string();
+                    }
                     match proxy(&call_api, &parsed) {
                         Ok(value) => value.to_string(),
                         Err(e) => serde_json::json!({"__error": e.to_string()}).to_string(),
@@ -379,5 +387,57 @@ mod tests {
             1,
             "崩溃记录应幂等"
         );
+    }
+}
+
+#[cfg(test)]
+mod v016_tests {
+    use super::*;
+
+    /// [v0.16.0 Medium] 生产宿主（QuickJsHost）必须执行宿主能力门禁：
+    /// 旧实现把任意 api 字符串原样交给 CapabilityProxy，
+    /// HostLimits 声明的「无直接 FS/网络/子进程」在生产上形同虚设。
+    /// 这里用一个"什么都能做"的 proxy 验证：阻断必须来自宿主门禁本身。
+    #[test]
+    fn quickjs_host_enforces_capability_gate_independently_of_proxy() {
+        let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = seen.clone();
+        let host = QuickJsHost::new(
+            MirrorSource::Opencode,
+            Arc::new(move |_api: &str, _: &serde_json::Value| {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(serde_json::json!({"ok": true}))
+            }),
+            HostLimits::default(),
+        );
+        let code = "export default { invoke(api, args) { return pexus.call(api, args); } };";
+        host.load("gate", code).unwrap();
+        // 被禁能力：宿主门禁必须直接拒绝，且**不得**到达 proxy。
+        let before = seen.load(std::sync::atomic::Ordering::SeqCst);
+        let r = host.invoke("gate", "process.spawn", &serde_json::json!({}));
+        assert!(r.is_err(), "process.spawn 必须被宿主门禁拒绝");
+        assert_eq!(
+            seen.load(std::sync::atomic::Ordering::SeqCst),
+            before,
+            "被禁能力不得触达 CapabilityProxy（说明门禁在宿主侧生效）"
+        );
+        // 允许的能力照常透传。
+        let r = host.invoke("gate", "session.get", &serde_json::json!({}));
+        assert!(r.is_ok(), "普通能力应正常透传");
+    }
+
+    /// [v0.16.0] 门禁下沉为公共函数：两个宿主实现共用同一份判定。
+    #[test]
+    fn enforce_host_capability_is_shared_by_both_hosts() {
+        let limits = HostLimits::default();
+        // 子进程能力被拒。
+        assert!(crate::enforce_host_capability("process.spawn", &limits).is_err());
+        // fs/net 走代理（不直接拒绝），但受 limits 开关控制。
+        assert!(crate::enforce_host_capability("fs.read", &limits).is_ok());
+        assert!(crate::enforce_host_capability("net.get", &limits).is_ok());
+        // 关闭限制后不再拒绝子进程。
+        let mut relaxed = limits.clone();
+        relaxed.no_subprocess = false;
+        assert!(crate::enforce_host_capability("process.spawn", &relaxed).is_ok());
     }
 }

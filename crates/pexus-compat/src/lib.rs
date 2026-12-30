@@ -44,6 +44,29 @@ impl Default for HostLimits {
 pub type CapabilityProxy =
     Arc<dyn Fn(&str, &serde_json::Value) -> Result<serde_json::Value> + Send + Sync>;
 
+/// [v0.16.0 Medium] 宿主能力门禁（与具体宿主实现无关）。
+///
+/// 旧实现把门禁写在 `IsolatedJsHost::capability_request` 里，而生产实际使用的
+/// `QuickJsHost` 把任意 `api` 字符串原样交给 `CapabilityProxy`，不做任何前缀
+/// 判定 → `HostLimits` 声明的「无直接 FS/网络/子进程」沙箱承诺在生产宿主上
+/// 完全失效：一旦能力代理接入真实能力，`process.spawn` 等被禁能力直通。
+///
+/// 本函数下沉为公共门禁，所有宿主实现共用，声明与实际行为不再漂移。
+pub fn enforce_host_capability(api: &str, limits: &HostLimits) -> Result<Option<()>> {
+    if limits.no_direct_fs && api.starts_with("fs.") {
+        return Ok(Some(())); // 允许经代理访问
+    }
+    if limits.no_direct_net && api.starts_with("net.") {
+        return Ok(Some(()));
+    }
+    if limits.no_subprocess && api.starts_with("process.spawn") {
+        return Err(PexusError::Permission(
+            "宿主禁止启动子进程，请使用 terminal.exec 工具".into(),
+        ));
+    }
+    Ok(None)
+}
+
 /// 宿主适配器接口。
 pub trait HostAdapter: Send + Sync {
     fn name(&self) -> &'static str;
@@ -105,20 +128,8 @@ impl IsolatedJsHost {
 
     /// 能力请求必须经代理；禁止直接 FS/网络/子进程。
     fn capability_request(&self, api: &str, args: &serde_json::Value) -> Result<serde_json::Value> {
-        if self.limits.no_direct_fs && api.starts_with("fs.") {
-            return (self.proxy)(api, args);
-        }
-        if self.limits.no_direct_net && api.starts_with("net.") {
-            return (self.proxy)(api, args);
-        }
-        if self.limits.no_subprocess && api.starts_with("process.spawn") {
-            return Err(PexusError::Permission(
-                "宿主禁止启动子进程，请使用 terminal.exec 工具".into(),
-            ));
-        }
-        if api.starts_with("provider.") || api.starts_with("session.") {
-            return (self.proxy)(api, args);
-        }
+        // [v0.16.0] 门禁下沉为公共函数，与 QuickJsHost 共用同一份判定。
+        enforce_host_capability(api, &self.limits)?;
         (self.proxy)(api, args)
     }
 }

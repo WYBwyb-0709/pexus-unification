@@ -259,7 +259,20 @@ fn match_bank_card(c: &[char], p: usize) -> Option<(usize, &'static str)> {
 }
 
 fn match_token(c: &[char], p: usize) -> Option<(usize, &'static str)> {
-    for prefix in ["github_pat_", "sk_", "sk-", "pk_", "ghp_", "gho_"] {
+    // [v0.16.0 Low] 补齐统一密钥识别器覆盖的前缀：
+    // 旧实现漏了 `xoxb-`/`xoxp-`（Slack）与 `AKIA`/`ASIA`（AWS），
+    // 这些会随聊天记录明文持久化到 cache/unifychat.json。
+    for prefix in [
+        "github_pat_",
+        "sk_",
+        "sk-",
+        "pk_",
+        "ghp_",
+        "gho_",
+        "xoxb-",
+        "xoxp-",
+        "AIza",
+    ] {
         let pc: Vec<char> = prefix.chars().collect();
         if p + pc.len() <= c.len() && c[p..p + pc.len()] == pc[..] {
             let mut len = pc.len();
@@ -271,6 +284,53 @@ fn match_token(c: &[char], p: usize) -> Option<(usize, &'static str)> {
             if len - pc.len() >= 8 {
                 return Some((len, "token"));
             }
+        }
+    }
+    // AWS Access Key ID：固定前缀 AKIA/ASIA + 16 位大写字母数字。
+    for prefix in ["AKIA", "ASIA"] {
+        let pc: Vec<char> = prefix.chars().collect();
+        if p + pc.len() <= c.len() && c[p..p + pc.len()] == pc[..] {
+            let mut len = pc.len();
+            while p + len < c.len() && c[p + len].is_ascii_alphanumeric() {
+                len += 1;
+            }
+            if len - pc.len() >= 16 {
+                return Some((len, "token"));
+            }
+        }
+    }
+    // [v0.16.0 Low] PEM 私钥块：整块脱敏（含 BEGIN/END 行与中间 base64）。
+    // 头部形如 `-----BEGIN RSA PRIVATE KEY-----`（BEGIN 与 PRIVATE 之间是算法名），
+    // 故按「-----BEGIN 」前缀 + 后续任意位置出现 PRIVATE KEY-----」判定。
+    const PEM_BEGIN: &[char] = &['-', '-', '-', '-', '-', 'B', 'E', 'G', 'I', 'N', ' '];
+    const PEM_END_MARK: &[char] = &[
+        'P', 'R', 'I', 'V', 'A', 'T', 'E', ' ', 'K', 'E', 'Y', '-', '-', '-', '-', '-',
+    ];
+    if c.len() >= p + PEM_BEGIN.len() && c[p..p + PEM_BEGIN.len()] == PEM_BEGIN[..] {
+        // 找到 END 行则吞到该行末尾；未闭合则吞到结尾（宁可多脱敏，不可漏密钥）。
+        let mut len = 0usize;
+        let mut found_end = false;
+        // BEGIN 行本身也含 "PRIVATE KEY-----"，故 END 搜索必须从 BEGIN 行之后开始。
+        let mut search_from = p + PEM_BEGIN.len();
+        while search_from < c.len() && c[search_from] != '\n' {
+            search_from += 1;
+        }
+        let mut i = search_from;
+        while i + PEM_END_MARK.len() <= c.len() {
+            if c[i..i + PEM_END_MARK.len()] == PEM_END_MARK[..] {
+                // END 标记（"PRIVATE KEY-----"）本身就结束该行：
+                // 不可再扫描到换行，否则会连带吞掉同一行后续的正常文本。
+                len = (i + PEM_END_MARK.len()) - p;
+                found_end = true;
+                break;
+            }
+            i += 1;
+        }
+        if !found_end {
+            len = c.len() - p;
+        }
+        if len > PEM_BEGIN.len() {
+            return Some((len, "private_key"));
         }
     }
     None
@@ -1024,5 +1084,33 @@ mod tests {
         assert!(!s.contains("TOOLSECRET123456"));
         assert!(!s.contains("ABCD1234EFGH"));
         assert!(s.contains("hello") && s.contains("plain"));
+    }
+
+    /// [v0.16.0 Low] 导入会话脱敏必须覆盖 PEM 私钥块、AWS AKIA、Slack xoxb-
+    /// （旧实现漏脱敏 → 聊天记录中的私钥明文持久化到 cache/unifychat.json）。
+    #[test]
+    fn redact_text_covers_pem_and_cloud_keys() {
+        let pem = "before -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\n-----END RSA PRIVATE KEY----- after";
+        let (out, _) = redact_text(pem);
+        assert!(
+            !out.contains("MIIEowIBAAKCAQEA"),
+            "PEM 私钥体必须脱敏: {out}"
+        );
+        assert!(
+            out.contains("before") && out.contains("after"),
+            "非密钥内容保留"
+        );
+
+        let (out, _) = redact_text("key AKIAIOSFODNN7EXAMPLE here");
+        assert!(
+            !out.contains("AKIAIOSFODNN7EXAMPLE"),
+            "AWS AKIA 必须脱敏: {out}"
+        );
+
+        let (out, _) = redact_text("slack xoxb-1234567890-abcdefghijkl here");
+        assert!(
+            !out.contains("xoxb-1234567890"),
+            "Slack token 必须脱敏: {out}"
+        );
     }
 }

@@ -17,6 +17,12 @@ use pexus_types::{new_id, PexusError, Result};
 
 /// [v0.13.0 High] 递归检查 JSON 树是否含密钥材料：敏感键名（不区分大小写）
 /// 或常见密钥值模式。keys 与 values 都查，数组递归，深度上限 64 防栈溢出。
+///
+/// [v0.16.0 Medium] 键名判定复用 `pexus_types::events::is_sensitive_key`，
+/// 值级判定复用 `contains_secret_value`——旧实现自带一份更弱的清单
+/// （不识别 `ghp_`/`github_pat_`/`AKIA`/`xoxb-`/PEM 私钥块），
+/// 导致 `{"note":"ghp_abcdefghijklmnop"}` 能通过同步门禁，
+/// 被明文写到远端主机的 ledger-view-*.json → 密钥跨主机泄漏。
 fn contains_secret_material(value: &serde_json::Value) -> bool {
     fn walk(v: &serde_json::Value, depth: usize) -> bool {
         if depth > 64 {
@@ -24,27 +30,14 @@ fn contains_secret_material(value: &serde_json::Value) -> bool {
         }
         match v {
             serde_json::Value::Object(map) => map.iter().any(|(k, child)| {
-                let lk = k.to_ascii_lowercase();
-                [
-                    "secret",
-                    "api_key",
-                    "apikey",
-                    "password",
-                    "token",
-                    "credential",
-                    "private_key",
-                ]
-                .iter()
-                .any(|m| lk.contains(m))
+                pexus_types::events::is_sensitive_key(k)
+                    || ["apikey", "credential", "private_key"]
+                        .iter()
+                        .any(|m| k.to_ascii_lowercase().contains(m))
                     || walk(child, depth + 1)
             }),
             serde_json::Value::Array(items) => items.iter().any(|x| walk(x, depth + 1)),
-            serde_json::Value::String(s) => {
-                let lower = s.to_ascii_lowercase();
-                ["sk-", "sk_", "api_key=", "token=", "password=", "bearer "]
-                    .iter()
-                    .any(|m| lower.contains(m))
-            }
+            serde_json::Value::String(s) => pexus_types::events::contains_secret_value(s),
             _ => false,
         }
     }
@@ -279,13 +272,82 @@ impl RemoteManager {
         Ok(result)
     }
 
+    /// [v0.16.0 Medium] 远程路径必须落在 `workspace_root` 内。
+    ///
+    /// 旧实现把 `path` 原样透传给 SFTP，`workspace_root` 只在 `sync()` 里用到
+    /// → file_read/file_write/file_list 可读 `/etc/shadow`、写
+    /// `~/.ssh/authorized_keys`。这里做词法归一 + 越界拒绝（远端为 POSIX 主机）。
+    fn resolve_remote_path(target: &RemoteTarget, path: &str) -> Result<String> {
+        let root = target.workspace_root.trim();
+        if root.is_empty() {
+            return Err(PexusError::Config(
+                "远端目标未配置 workspace_root，拒绝文件访问".into(),
+            ));
+        }
+        if path.contains('\0') {
+            return Err(PexusError::Permission("路径含空字节".into()));
+        }
+        // 词法归一：拼接 root 后消解 `.`/`..`，不触碰远端文件系统（避免 TOCTOU）。
+        let joined = if path.starts_with('/') {
+            path.to_string()
+        } else {
+            format!("{}/{}", root.trim_end_matches('/'), path)
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for seg in joined.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    // 越出 root → 拒绝（不得静默截断到 root，那会读到意外文件）。
+                    if parts.len() <= root.split('/').filter(|s| !s.is_empty()).count() {
+                        return Err(PexusError::Permission(format!(
+                            "路径越出 workspace_root: {path}"
+                        )));
+                    }
+                    parts.pop();
+                }
+                s => parts.push(s),
+            }
+        }
+        let normalized = format!("/{}", parts.join("/"));
+        let root_norm = {
+            let mut r: Vec<&str> = Vec::new();
+            for seg in root.split('/') {
+                match seg {
+                    "" | "." => {}
+                    ".." => {
+                        r.pop();
+                    }
+                    s => r.push(s),
+                }
+            }
+            format!("/{}", r.join("/"))
+        };
+        if normalized != root_norm && !normalized.starts_with(&format!("{root_norm}/")) {
+            return Err(PexusError::Permission(format!(
+                "路径越出 workspace_root: {path}"
+            )));
+        }
+        Ok(normalized)
+    }
+
     pub fn file_read(&self, target_id: &str, path: &str, ctx: &CausationContext) -> Result<String> {
+        // [v0.16.0] 急停期间禁止一切远端访问（旧实现只有 exec 查 halted）。
+        if *self.halted.read() {
+            return Err(PexusError::Halted("急停期间禁止远程文件读取".into()));
+        }
         let target = self.target(target_id)?;
+        let resolved = Self::resolve_remote_path(&target, path)?;
         self.ensure_connected(&target, ctx)?;
-        self.transport.file_read(&target, path)
+        self.transport.file_read(&target, &resolved)
     }
 
     /// 远程文件写入视为 fs:write 高风险，需审批。
+    ///
+    /// [v0.16.0 Medium] 审批改为**强制**：旧实现审批仅在配置了 approver 时
+    /// 执行（`Option`），而生产装配未设置任何 approver → 高风险写入完全无闸门。
+    /// 现在无 approver 即拒绝（fail-closed）。
+    #[allow(clippy::too_many_arguments)]
     pub fn file_write(
         &self,
         target_id: &str,
@@ -293,14 +355,22 @@ impl RemoteManager {
         content: &str,
         ctx: &CausationContext,
     ) -> Result<()> {
+        // [v0.16.0] 急停期间禁止一切远端写入。
+        if *self.halted.read() {
+            return Err(PexusError::Halted("急停期间禁止远程文件写入".into()));
+        }
         let target = self.target(target_id)?;
-        if let Some(approver) = &self.approver {
-            if !approver.approve_write(&target, path)? {
-                return Err(PexusError::Policy("远程写入审批未通过".into()));
-            }
+        let resolved = Self::resolve_remote_path(&target, path)?;
+        // [v0.16.0] 审批强制：无 approver 即拒绝，不得静默放行高风险写入。
+        let approver = self
+            .approver
+            .as_ref()
+            .ok_or_else(|| PexusError::Policy("远程写入未配置审批通道，拒绝执行".into()))?;
+        if !approver.approve_write(&target, &resolved)? {
+            return Err(PexusError::Policy("远程写入审批未通过".into()));
         }
         self.ensure_connected(&target, ctx)?;
-        self.transport.file_write(&target, path, content)
+        self.transport.file_write(&target, &resolved, content)
     }
 
     pub fn file_list(
@@ -309,9 +379,14 @@ impl RemoteManager {
         path: &str,
         ctx: &CausationContext,
     ) -> Result<Vec<String>> {
+        // [v0.16.0] 急停期间禁止一切远端访问。
+        if *self.halted.read() {
+            return Err(PexusError::Halted("急停期间禁止远程目录列举".into()));
+        }
         let target = self.target(target_id)?;
+        let resolved = Self::resolve_remote_path(&target, path)?;
         self.ensure_connected(&target, ctx)?;
-        self.transport.file_list(&target, path)
+        self.transport.file_list(&target, &resolved)
     }
 
     /// Ledger 同步仅同步脱敏视图，不同步原始密钥。
@@ -507,5 +582,115 @@ mod tests {
         m.exec("dev-box", "ls", None, 1000, &ctx).unwrap();
         assert_eq!(m.halt(&ctx).unwrap(), 1);
         assert!(m.exec("dev-box", "ls", None, 1000, &ctx).is_err());
+    }
+}
+
+#[cfg(test)]
+mod v016_tests {
+    use super::*;
+
+    struct ApproveAll;
+    impl RemoteApprover for ApproveAll {
+        fn approve_exec(&self, _: &RemoteTarget, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn approve_write(&self, _: &RemoteTarget, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+    }
+
+    fn target() -> RemoteTarget {
+        RemoteTarget {
+            id: "dev".into(),
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            auth_method: "key".into(),
+            key_ref: Some("keyring://x".into()),
+            known_hosts: "~/.ssh/known_hosts".into(),
+            strict_host_key: true,
+            allowed_commands: vec!["git".into()],
+            allow_agent_forwarding: false,
+            allow_port_forwarding: false,
+            workspace_root: "/home/me/work".into(),
+            sync_ledger: true,
+        }
+    }
+
+    /// [v0.16.0 Medium] 远端文件路径必须落在 workspace_root 内：
+    /// 旧实现把 path 原样透传给 SFTP → 可读 /etc/shadow、写 ~/.ssh/authorized_keys。
+    #[test]
+    fn remote_paths_must_stay_within_workspace_root() {
+        let t = target();
+        for bad in [
+            "/etc/shadow",
+            "../../../etc/passwd",
+            "/home/me/work/../../../root/.ssh/authorized_keys",
+            "..",
+            "a/../../b",
+        ] {
+            assert!(
+                RemoteManager::resolve_remote_path(&t, bad).is_err(),
+                "应拒绝越界路径: {bad}"
+            );
+        }
+        // root 内与 root 本身必须放行。
+        assert_eq!(
+            RemoteManager::resolve_remote_path(&t, "/home/me/work").unwrap(),
+            "/home/me/work"
+        );
+        assert_eq!(
+            RemoteManager::resolve_remote_path(&t, "sub/file.txt").unwrap(),
+            "/home/me/work/sub/file.txt"
+        );
+        assert_eq!(
+            RemoteManager::resolve_remote_path(&t, "./sub/../f.txt").unwrap(),
+            "/home/me/work/f.txt"
+        );
+    }
+
+    /// [v0.16.0 Medium] 远程写入审批强制：无 approver 即拒绝（fail-closed）。
+    /// 生产装配未设置 approver，旧实现因此对高风险写入完全无闸门。
+    #[test]
+    fn remote_write_without_approver_is_denied() {
+        let m = RemoteManager::new(Arc::new(MockTransport));
+        let ctx = CausationContext::default();
+        let r = m.file_write("dev", "f.txt", "x", &ctx);
+        assert!(r.is_err(), "无审批通道时必须拒绝远程写入");
+    }
+
+    /// [v0.16.0] 急停期间禁止一切远端文件访问（旧实现只有 exec 查 halted）。
+    #[test]
+    fn remote_file_ops_are_blocked_after_halt() {
+        let m = RemoteManager::new(Arc::new(MockTransport)).with_approver(Arc::new(ApproveAll));
+        let ctx = CausationContext::default();
+        m.halt(&ctx).unwrap();
+        assert!(m.file_read("dev", "/home/me/work/f.txt", &ctx).is_err());
+        assert!(m
+            .file_write("dev", "/home/me/work/f.txt", "x", &ctx)
+            .is_err());
+        assert!(m.file_list("dev", "/home/me/work", &ctx).is_err());
+    }
+
+    /// [v0.16.0 Medium] 远端同步的密钥检测必须与账本本体一致：
+    /// 旧实现不识别 ghp_/github_pat_/AKIA/xoxb-/PEM → 密钥可明文落到远端主机。
+    #[test]
+    fn remote_sync_blocks_github_and_pem_secrets() {
+        assert!(contains_secret_material(&serde_json::json!({
+            "note": "ghp_abcdefghijklmnopqrst"
+        })));
+        assert!(contains_secret_material(&serde_json::json!({
+            "note": "github_pat_11ABCDEFG0abcdefghijklmnop"
+        })));
+        assert!(contains_secret_material(&serde_json::json!({
+            "note": "AKIAIOSFODNN7EXAMPLE"
+        })));
+        assert!(contains_secret_material(&serde_json::json!({
+            "note": "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----"
+        })));
+        // 正常内容不得误报。
+        assert!(!contains_secret_material(&serde_json::json!({
+            "note": "hello world", "count": 3
+        })));
     }
 }

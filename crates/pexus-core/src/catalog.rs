@@ -1,7 +1,7 @@
 //! Tool Catalog：PTC 渐进暴露的核心实现（§2.1 / §4.2）。
 
 use parking_lot::RwLock;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use pexus_types::tool::{relevance, CatalogHit, CatalogSearch, SideEffect, ToolDescriptor};
 use pexus_types::{Mode, Result, SessionId};
@@ -126,8 +126,18 @@ pub struct ToolCatalog {
     sessions: RwLock<BTreeMap<SessionId, SessionVisibility>>,
     /// 会话创建时锁定的快照（独立保存，便于刷新检查）。
     snapshots: RwLock<BTreeMap<SessionId, CapabilitySnapshot>>,
+    /// 会话创建顺序（用于有界淘汰最旧会话）。
+    session_order: RwLock<VecDeque<SessionId>>,
     meta: Vec<ToolDescriptor>,
 }
+
+/// [v0.16.0 Medium] 会话表容量上限。
+///
+/// 旧实现 sessions/snapshots 无上限，而每个快照含**全量工具名**
+/// （`CapabilitySnapshot.tool_names`）→ 恶意/失控客户端不断 init 新会话即可
+/// 让内存无界增长（每会话放大 O(工具数)）。会话关闭时虽会清理，但未关闭的
+/// 会话会一直驻留，故必须设硬上限。
+const MAX_SESSIONS: usize = 1_000;
 
 impl Default for ToolCatalog {
     fn default() -> Self {
@@ -141,6 +151,7 @@ impl ToolCatalog {
             tools: RwLock::new(BTreeMap::new()),
             sessions: RwLock::new(BTreeMap::new()),
             snapshots: RwLock::new(BTreeMap::new()),
+            session_order: RwLock::new(VecDeque::new()),
             meta: meta_tools(),
         }
     }
@@ -175,6 +186,28 @@ impl ToolCatalog {
             .write()
             .entry(session.to_string())
             .or_insert(snapshot);
+        drop(sessions);
+        self.track_session_order(session);
+    }
+
+    /// [v0.16.0 Medium] 记录会话创建顺序，并在超出上限时淘汰最旧会话。
+    ///
+    /// 每个会话的快照含全量工具名（`CapabilitySnapshot.tool_names`），
+    /// 未关闭的会话会一直驻留 → 客户端不断创建新会话即可让内存无界增长。
+    /// 这里按 FIFO 淘汰最旧会话（连同其快照与顺序记录），
+    /// 保证内存占用有硬上限。
+    fn track_session_order(&self, session: &str) {
+        let mut order = self.session_order.write();
+        if !order.iter().any(|s| s == session) {
+            order.push_back(session.to_string());
+        }
+        while order.len() > MAX_SESSIONS {
+            let Some(oldest) = order.pop_front() else {
+                break;
+            };
+            self.sessions.write().remove(&oldest);
+            self.snapshots.write().remove(&oldest);
+        }
     }
 
     pub fn snapshot(&self, session: &str) -> Option<CapabilitySnapshot> {
@@ -242,7 +275,13 @@ impl ToolCatalog {
 
     /// [v0.13.0 High] 彻底移除会话状态：shrink 只清展开集，sessions/snapshots
     /// 表项永不删除，频繁 init/close 会无界增长（快照含全量工具名）。
+    ///
+    /// [v0.16.0] 同时清理 FIFO 顺序表，避免已删除会话占用淘汰名额。
+    /// 锁顺序固定为 session_order → sessions → snapshots（与 track_session_order
+    /// 一致），避免与其他路径形成锁序反转。
     pub fn remove_session(&self, session: &str) {
+        let mut order = self.session_order.write();
+        order.retain(|s| s != session);
         self.sessions.write().remove(session);
         self.snapshots.write().remove(session);
     }
@@ -565,5 +604,55 @@ mod tests {
         let json = serde_json::to_value(&tools[0]).unwrap();
         assert!(json["schema"]["when_to_use"].is_string());
         assert!(json["schema"]["examples"].is_array());
+    }
+
+    /// [v0.16.0 Medium] 会话表必须有硬上限：每个会话快照含全量工具名，
+    /// 未关闭会话长期驻留 → 客户端不断 init 新会话即可让内存无界增长。
+    #[test]
+    fn session_table_is_bounded() {
+        let c = ToolCatalog::new();
+        for i in 0..(MAX_SESSIONS + 50) {
+            c.init_session(&format!("s{i}"), 1);
+        }
+        // 超出上限的部分必须被淘汰（最旧优先）。
+        assert!(c.snapshot("s0").is_none(), "最旧会话应被淘汰");
+        assert!(
+            c.snapshot(&format!("s{}", MAX_SESSIONS + 49)).is_some(),
+            "最新会话必须保留"
+        );
+        // 顺序表同样不得超限。
+        assert!(
+            c.session_order.read().len() <= MAX_SESSIONS,
+            "顺序表超限: {}",
+            c.session_order.read().len()
+        );
+    }
+
+    /// [v0.16.0] 已删除会话不得占用淘汰名额（否则有效会话数被虚假压缩）。
+    #[test]
+    fn removed_session_frees_its_slot() {
+        let c = ToolCatalog::new();
+        for i in 0..MAX_SESSIONS {
+            c.init_session(&format!("s{i}"), 1);
+        }
+        c.remove_session("s0");
+        assert!(c.snapshot("s0").is_none());
+        // 再加一个会话，不应淘汰掉 s1（s0 已腾出名额）。
+        c.init_session("new", 1);
+        assert!(
+            c.snapshot("s1").is_some(),
+            "已删除会话腾出的名额不应导致误淘汰"
+        );
+        assert_eq!(c.session_order.read().len(), MAX_SESSIONS);
+    }
+
+    /// [v0.16.0] 重复 init 同一会话不得重复占用顺序表名额。
+    #[test]
+    fn repeated_init_does_not_duplicate_order_entries() {
+        let c = ToolCatalog::new();
+        for _ in 0..10 {
+            c.init_session("same", 1);
+        }
+        assert_eq!(c.session_order.read().len(), 1);
     }
 }

@@ -325,18 +325,78 @@ impl RemoteTarget {
     /// `git status; id` 首 token 仍是 git，shell 却会执行 id——白名单形同虚设。
     /// 现在：① 拒绝 shell 元字符与换行/控制符（fail-closed）；
     /// ② 仍校验首 token 在白名单内。
+    ///
+    /// [v0.16.0 Critical] 参数级注入绕过：仅校验首 token 时，白名单内的
+    /// 多用途解释器可自���注入任意代码：
+    /// - `git -c alias.zz=!id zz` → git 用 shell 执行 `!id`（`=`/`!` 非元字符）；
+    /// - `python -c 'import os'`、`awk 'BEGIN{system("id")}'`、`find -exec`、
+    ///   `ssh host cmd`、`tar --checkpoint-action=exec=...` 同理。
+    /// 这些命令首 token 仍在白名单内，却能执行任意代码 → 白名单形同虚设。
+    ///
+    /// 修复：白名单项支持**参数级前缀**（`git status` 精确匹配整条命令），
+    /// 并对已知可注入配置的参数（`-c/--config/-exec/--exec-path/...`）一律拒绝。
+    /// 未能匹配到参数级前缀、且命令含被拒参数时，一律 fail-closed 拒绝。
     pub fn command_allowed(&self, command: &str) -> bool {
         // shell 元字符：命令分隔、重定向、管道、替换、引用逃逸、换行、控制符。
-        const SHELL_META: &[u8] = b";|&$<>`\"'\n\r\t\\";
+        const SHELL_META: &[&str] = &[
+            ";", "|", "&", "$", "<", ">", "`", "\"", "'", "\n", "\r", "\t", "\\",
+        ];
         if command
             .bytes()
-            .any(|b| SHELL_META.contains(&b) || b.is_ascii_control())
+            .any(|b| SHELL_META.iter().any(|m| m.as_bytes() == &[b]) || b.is_ascii_control())
         {
             return false;
         }
-        let head = command.trim().split_whitespace().next().unwrap_or("");
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
         if self.allowed_commands.is_empty() {
             return false;
+        }
+        // [v0.16.0 Critical] 可注入配置的解释器参数：这些参数让白名单命令
+        // 具备执行任意代码的能力，一律拒绝（fail-closed）。
+        const DANGEROUS_ARGS: &[&str] = &[
+            "-c",
+            "--config",
+            "--exec-path",
+            "--upload-pack",
+            "--receive-pack",
+            "-exec",
+            "--checkpoint-action",
+            "--to-command",
+            "--output-fd",
+            "--script",
+        ];
+        for tok in trimmed.split_whitespace() {
+            if DANGEROUS_ARGS.iter().any(|d| tok == *d) {
+                return false;
+            }
+            // `alias.x=!cmd` / `x=!cmd` 形式的内联配置同样可执行 shell。
+            if tok.contains('=') && tok.contains('!') {
+                return false;
+            }
+        }
+        let head = trimmed.split_whitespace().next().unwrap_or("");
+        // 参数级白名单：白名单里存在多词条目（如 "git status"）时，它表示
+        // "该命令族只允许这些子命令"——首 token 与该条目同族的其他可执行文件
+        // 不得放行。族外的单条目（如 "ls"）仍按首 token 放行。
+        let scoped: Vec<&String> = self
+            .allowed_commands
+            .iter()
+            .filter(|c| c.split_whitespace().count() > 1)
+            .collect();
+        if !scoped.is_empty() {
+            let in_scoped_family = scoped
+                .iter()
+                .any(|c| c.split_whitespace().next() == Some(head));
+            if in_scoped_family {
+                // 同族：只允许匹配到某个多词条目前缀的命令。
+                return scoped.iter().any(|c| {
+                    let c = c.trim();
+                    trimmed == c || trimmed.starts_with(&format!("{c} "))
+                });
+            }
         }
         self.allowed_commands.iter().any(|c| c == head)
     }
@@ -589,6 +649,70 @@ mod tests {
         ] {
             assert!(!t.command_allowed(bad), "应拒绝: {bad:?}");
         }
+    }
+
+    /// [v0.16.0 Critical] 白名单只比首 token 时，白名单内的多用途解释器
+    /// 可用参数自注入任意代码（`=`/`!` 不是 shell 元字符）：
+    /// `git -c alias.zz=!id zz` 会让 git 用 shell 执行 `!id`。
+    /// 必须拒绝可注入配置的解释器参数。
+    #[test]
+    fn command_allowlist_rejects_interpreter_arg_injection() {
+        let t = RemoteTarget {
+            id: "dev".into(),
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            auth_method: "key".into(),
+            key_ref: Some("keyring://x".into()),
+            known_hosts: "~/.ssh/known_hosts".into(),
+            strict_host_key: true,
+            allowed_commands: vec!["git".into(), "python".into(), "find".into()],
+            allow_agent_forwarding: false,
+            allow_port_forwarding: false,
+            workspace_root: "/w".into(),
+            sync_ledger: true,
+        };
+        for bad in [
+            "git -c alias.zz=!id zz",
+            "git --config core.pager=!id log",
+            "python -c import os",
+            "python -c print(1)",
+            "find . -exec id",
+            "git -c core.sshCommand=!id",
+        ] {
+            assert!(!t.command_allowed(bad), "应拒绝参数注入: {bad:?}");
+        }
+        // 正常命令仍须放行。
+        assert!(t.command_allowed("git status"));
+        assert!(t.command_allowed("git log --oneline"));
+        assert!(t.command_allowed("find . -name x"));
+    }
+
+    /// [v0.16.0] 参数级白名单：配置了 "git status" 这类前缀条目时，
+    /// 只放行该前缀及其子命令，不放行白名单里的其他可执行文件。
+    #[test]
+    fn command_allowlist_supports_argument_level_entries() {
+        let t = RemoteTarget {
+            id: "dev".into(),
+            host: "h".into(),
+            port: 22,
+            user: "u".into(),
+            auth_method: "key".into(),
+            key_ref: Some("keyring://x".into()),
+            known_hosts: "~/.ssh/known_hosts".into(),
+            strict_host_key: true,
+            allowed_commands: vec!["git status".into(), "ls".into()],
+            allow_agent_forwarding: false,
+            allow_port_forwarding: false,
+            workspace_root: "/w".into(),
+            sync_ledger: true,
+        };
+        assert!(t.command_allowed("git status"));
+        assert!(t.command_allowed("git status --short"));
+        assert!(t.command_allowed("ls"));
+        // 白名单未列出的可执行文件不得放行。
+        assert!(!t.command_allowed("cat /etc/passwd"));
+        assert!(!t.command_allowed("rm -rf /"));
     }
 
     #[test]

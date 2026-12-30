@@ -66,9 +66,14 @@ impl Permission {
     }
 
     /// 是否为只读权限。
+    ///
+    /// [v0.16.0 Medium] `net:` 不再视为只读。
+    /// 旧实现把 `net:`（以及 `model:`/`probe:`）计入只读集合，而默认策略是
+    /// 「只读允许」→ 插件只要声明 `net:attacker.example` 就获得**无审批**的
+    /// 出站联网能力，可把工作区内容（含凭据）发往任意主机，构成默认放行的
+    /// 数据外泄面。`model:`/`probe:` 是模型探测通道（目标受控），保留只读。
     pub fn is_read_only(&self) -> bool {
         self.0.starts_with("fs:read")
-            || self.0.starts_with("net:")
             || self.0.starts_with("model:")
             || self.0.starts_with("probe:")
     }
@@ -271,6 +276,21 @@ mod tests {
         let w = Permission::new("fs:write:/tmp/x").unwrap();
         assert!(w.is_high_risk());
         assert!(Permission::new("bogus").is_err());
+    }
+
+    /// [v0.16.0 Medium] `net:` 不得归类为只读：
+    /// 默认策略是「只读允许」，把 net: 计入只读集合会让插件声明
+    /// `net:attacker.example` 即获得**无审批**的出站联网能力 → 数据外泄面。
+    /// 移出只读集合后走默认 Ask（需审批）。
+    #[test]
+    fn net_permission_is_not_read_only() {
+        let n = Permission::new("net:example.com").unwrap();
+        assert!(!n.is_read_only(), "net: 不得视为只读（否则默认放行外联）");
+        // 模型探测通道仍保持只读。
+        let m = Permission::new("model:select:openai:gpt").unwrap();
+        assert!(m.is_read_only());
+        let pr = Permission::new("probe:model").unwrap();
+        assert!(pr.is_read_only());
     }
 
     #[test]
