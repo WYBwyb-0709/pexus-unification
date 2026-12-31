@@ -119,9 +119,20 @@ struct FileLock {
 
 /// 判断进程是否存活（unix 走 /proc；其他平台保守认为存活）。
 fn process_alive(pid: u32) -> bool {
+    // [v0.17.0 High] 旧实现只查 /proc/{pid}：macOS/BSD 同属 unix 但没有 /proc，
+    // exists() 恒为 false → 活锁 5 秒后即被误判陈旧并抢占（哈希链撕裂）。
+    // 改用 kill(pid, 0)：0 或 EPERM 表示进程存在；ESRCH 表示不存在。
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
     #[cfg(unix)]
     {
-        std::path::Path::new(&format!("/proc/{pid}")).exists()
+        let rc = unsafe { libc::kill(pid as i32, 0) };
+        if rc == 0 {
+            return true;
+        }
+        // 存在但无权限发信号（属于其他用户）→ 视为存活。
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
     #[cfg(not(unix))]
     {
@@ -154,9 +165,27 @@ impl FileLock {
                     return Ok(Self { path, token });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    // 检查是否陈旧锁。
-                    if Self::is_stale(&path) {
-                        let _ = std::fs::remove_file(&path);
+                    // 读取判定（同一份内容作为抢占凭据）。
+                    let snapshot = std::fs::read_to_string(&path).unwrap_or_default();
+                    if Self::is_stale_content(&path, &snapshot) {
+                        // [v0.17.0 High] 旧实现「判定陈旧 → remove_file → 重新 create_new」
+                        // 存在 TOCTOU：A、B 同时判陈旧，A 删除并创建新锁后，B 的 remove_file
+                        // 会把 A 的新锁删掉，B 再创建成功 → 两个进程同时持锁，哈希链撕裂。
+                        // 改为原子 rename 抢占：同一路径只有一个 rename 能成功。
+                        let stolen = root.join(format!("raw.jsonl.lock.stale.{token}"));
+                        if std::fs::rename(&path, &stolen).is_ok() {
+                            let got = std::fs::read_to_string(&stolen).unwrap_or_default();
+                            if got != snapshot {
+                                // 抢到的不是判定为陈旧的那把锁（期间持有者已更换）→
+                                // 用 hard_link 还原：它不会覆盖已存在的新锁。还原失败说明
+                                // 新持有者已建锁，丢弃副本即可（不会出现双持有）。
+                                let _ = std::fs::hard_link(&stolen, &path);
+                            }
+                            let _ = std::fs::remove_file(&stolen);
+                            continue;
+                        }
+                        // rename 失败（路径被他人先抢走/已消失）：稍作退避再试。
+                        std::thread::sleep(std::time::Duration::from_millis(2));
                         continue;
                     }
                     if std::time::Instant::now() >= deadline {
@@ -172,6 +201,11 @@ impl FileLock {
     /// 判定既有锁是否可安全抢占。
     fn is_stale(path: &std::path::Path) -> bool {
         let content = std::fs::read_to_string(path).unwrap_or_default();
+        Self::is_stale_content(path, &content)
+    }
+
+    /// 以给定内容快照判定锁是否陈旧（调用方须用同一份快照做抢占，避免 TOCTOU）。
+    fn is_stale_content(path: &std::path::Path, content: &str) -> bool {
         let mut it = content.split_whitespace();
         let pid = it.next().and_then(|v| v.parse::<u32>().ok());
         let ts = it.next().and_then(|v| v.parse::<i64>().ok());
@@ -433,26 +467,55 @@ impl Ledger {
             }
         }
         let all = std::fs::read(path).map_err(|e| PexusError::Io(e.to_string()))?;
-        // 全量读取仍找不到换行 → 文件只有一条无换行记录：
-        // 整条内容都是尾段，链尾为空（由 repair_tail 判定为撕裂写并截断）。
-        Ok(Self::split_tail(&all, cipher).unwrap_or((String::new(), all.clone())))
+        Self::tail_of_whole_file(&all, cipher)
     }
 
-    /// 把原始字节切分为 (最后一条完整记录的 hash, 尾段字节)。
+    /// [v0.17.0 High] 全量读取后的尾部切分。
+    ///
+    /// 两种情况允许把整份内容当作"尾段"（链尾为空）：
+    /// - 文件里**没有任何换行**：说明只有一条未写完的记录；
+    /// 其余情况（有换行却切不出可解析的完整行）说明末尾记录损坏/被篡改 ——
+    /// 此时**绝不能**把整个文件当尾段交给 repair_tail 截断（那会物理抹掉全部历史，
+    /// 旧实现正是如此：末尾多一个空行即可让账本被截成 0 字节）。
+    fn tail_of_whole_file(raw: &[u8], cipher: &EventCipher) -> Result<(String, Vec<u8>)> {
+        if let Some(x) = Self::split_tail(raw, cipher) {
+            return Ok(x);
+        }
+        if !raw.contains(&b'\n') {
+            return Ok((String::new(), raw.to_vec()));
+        }
+        Err(PexusError::Internal(
+            "账本末尾完整行无法解析，拒绝自动截断（疑似损坏或篡改，需人工确认）".into(),
+        ))
+    }
+
+    /// 把原始字节切分为 (最后一条完成记录的 hash, 尾段字节)。
+    ///
+    /// [v0.17.0 High] 尾部可能跟着空行（例如崩溃/外部编辑留下 `\n\n`）：
+    /// 从后向前跳过空白行，取最后一条**非空白**完整行为链尾；
+    /// 尾段始终是最后一个换行之后的字节。找不到任何非空白完整行时返回 None
+    /// （由调用方区分"单条无换行记录"与"尾行损坏"）。
     fn split_tail(raw: &[u8], cipher: &EventCipher) -> Option<(String, Vec<u8>)> {
         let nl = raw.iter().rposition(|&c| c == b'\n')?;
-        let head = &raw[..nl];
-        let line_start = head
-            .iter()
-            .rposition(|&c| c == b'\n')
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let line = &head[line_start..];
-        if line.iter().all(|c| c.is_ascii_whitespace()) {
-            return None;
+        let tail = raw[nl + 1..].to_vec();
+        let body = &raw[..nl];
+        let mut cursor = body.len();
+        loop {
+            let line_start = body[..cursor]
+                .iter()
+                .rposition(|&c| c == b'\n')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let candidate = &body[line_start..cursor];
+            if !candidate.iter().all(|c| c.is_ascii_whitespace()) {
+                let hash = Self::hash_of_line(candidate, cipher).ok()?;
+                return Some((hash, tail));
+            }
+            if line_start == 0 {
+                return None;
+            }
+            cursor = line_start - 1;
         }
-        let hash = Self::hash_of_line(line, cipher).ok()?;
-        Some((hash, raw[nl + 1..].to_vec()))
     }
 
     /// 解析单行（hex → 解密 → JSON → 事件）并取其 hash。
@@ -521,10 +584,13 @@ impl Ledger {
         }
         // (b) 撕裂写：截断尾段，链尾保持为最后一条完整记录。
         if may_truncate {
-            let keep = std::fs::metadata(path)
+            // [v0.17.0 High] 尾段恒定位于最后一个换行之后（不含换行），
+            // 且 keep 用饱和减法，杜绝下溢后 set_len 出巨值或误截。
+            debug_assert!(!tail.contains(&b'\n'), "尾段不得跨行");
+            let len = std::fs::metadata(path)
                 .map_err(|e| PexusError::Io(e.to_string()))?
-                .len()
-                - tail.len() as u64;
+                .len();
+            let keep = len.saturating_sub(tail.len() as u64);
             let f = std::fs::OpenOptions::new()
                 .write(true)
                 .open(path)
@@ -556,6 +622,15 @@ impl Ledger {
         // 崩溃留下的残缺尾段若不先截断，后续 append 会接在半截 hex 之后，
         // 形成非法行 → 账本永久无法载入。
         let (disk_tail, recovered) = Self::repair_tail(&path, &self.cipher, true)?;
+        // [v0.17.0 Medium] 恢复出来的事件（崩溃前写完但缺换行）此刻**已持久化在磁盘**
+        // （repair_tail 已补写换行并 sync_data）。必须立刻进入内存索引，而不是等本次
+        // 追加成功之后 —— 否则本次写入失败提前返回 Err 时，内存会永久缺少这条已落盘事件，
+        // 查询/回放视图与磁盘不一致（直到重启）。
+        if let Some(ev) = recovered {
+            state.last_hash = ev.hash.clone();
+            Self::index_event(&mut state, &ev);
+            state.events.push(ev);
+        }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -578,23 +653,24 @@ impl Ledger {
         let plain =
             serde_json::to_vec(&event).map_err(|e| PexusError::Serialization(e.to_string()))?;
         let blob = self.cipher.encrypt(&plain)?;
-        file.write_all(hex::encode(blob).as_bytes())
-            .map_err(|e| PexusError::Io(e.to_string()))?;
-        file.write_all(b"\n")
-            .map_err(|e| PexusError::Io(e.to_string()))?;
-        if let Err(e) = file.sync_data() {
+        // [v0.17.0 Medium] 写入与 fsync 任一步失败都必须回滚到 start_len：
+        // 旧实现只在 sync_data 失败时回滚，write_all 失败（如 ENOSPC）会留下
+        // 半截行 —— 下一次 append 接在半截 hex 之后又形成非法行。
+        let write_result = (|| -> Result<()> {
+            file.write_all(hex::encode(blob).as_bytes())
+                .map_err(|e| PexusError::Io(e.to_string()))?;
+            file.write_all(b"\n")
+                .map_err(|e| PexusError::Io(e.to_string()))?;
+            file.sync_data()
+                .map_err(|e| PexusError::Io(format!("账本 fsync 失败: {e}")))?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
             let _ = file.set_len(start_len);
             let _ = std::fs::File::open(&path).and_then(|f| f.sync_all());
-            return Err(PexusError::Io(format!("账本 fsync 失败: {e}")));
+            return Err(e);
         }
         drop(file); // 释放文件句柄；_lock 在作用域结束时释放跨实例锁
-                    // [v0.16.0] 恢复出来的事件（崩溃前写完但缺换行）必须一并入索引，
-                    // 否则内存视图与磁盘不一致。
-        if let Some(ev) = recovered {
-            state.last_hash = ev.hash.clone();
-            Self::index_event(&mut state, &ev);
-            state.events.push(ev);
-        }
         state.last_hash = event.hash.clone();
         Self::index_event(&mut state, &event);
         state.events.push(event);
@@ -1385,5 +1461,119 @@ mod tmp_verify4 {
         println!("SAFE={safe}");
         let r = assert_no_secrets(&safe);
         println!("ASSERT_NO_SECRETS_ERR={:?}", r.err().map(|e| e.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod v017_tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("px-l17-{tag}-{}", new_id()))
+    }
+
+    /// [v0.17.0 High] 末尾多一个空行不得导致整个账本被截断：
+    /// 旧 split_tail 把空行判为"切不出有效行"→ scan_tail 回退为
+    /// 「整份文件都是尾段」→ repair_tail set_len(0) → 全部历史事件被物理删除。
+    #[test]
+    fn trailing_blank_line_does_not_wipe_ledger() {
+        let root = tmp("blank");
+        let ledger = Ledger::open(&root).unwrap();
+        for i in 0..2 {
+            let mut e = RawEvent::new(
+                EventType::ToolCall,
+                "s",
+                format!("c{i}"),
+                serde_json::json!({"i": i}),
+            );
+            e.ts_ms = 1_700_000_000_000 + i;
+            ledger.append_event(e).unwrap();
+        }
+        drop(ledger);
+        let path = root.join("raw.jsonl");
+        let before = std::fs::read(&path).unwrap();
+        let mut with_blank = before.clone();
+        with_blank.push(b'\n');
+        std::fs::write(&path, &with_blank).unwrap();
+
+        let reopened = Ledger::open(&root).unwrap();
+        let mut e = RawEvent::new(
+            EventType::ToolCall,
+            "s",
+            "after",
+            serde_json::json!({"i": 9}),
+        );
+        e.ts_ms = 1_700_000_000_100;
+        reopened.append_event(e).unwrap();
+        drop(reopened);
+
+        let again = Ledger::open(&root).unwrap();
+        assert_eq!(
+            again.stats()["events"].as_u64().unwrap(),
+            3,
+            "历史事件不得丢失（旧实现会截成只剩新事件）"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// [v0.17.0 High] 末尾"完整行"损坏（篡改/位翻转）时不得静默清空账本：
+    /// 必须报错拒绝自动截断。
+    #[test]
+    fn corrupt_last_complete_line_is_rejected_not_wiped() {
+        let root = tmp("corrupt");
+        let ledger = Ledger::open(&root).unwrap();
+        for i in 0..2 {
+            let mut e = RawEvent::new(
+                EventType::ToolCall,
+                "s",
+                format!("c{i}"),
+                serde_json::json!({"i": i}),
+            );
+            e.ts_ms = 1_700_000_000_000 + i;
+            ledger.append_event(e).unwrap();
+        }
+        drop(ledger);
+        let path = root.join("raw.jsonl");
+        let mut raw = std::fs::read(&path).unwrap();
+        // 篡改最后一行：翻掉最后一个 hex 字符
+        let last = raw.len() - 2; // 倒数第二个字节是换行
+        raw[last] = if raw[last] == b'a' { b'b' } else { b'a' };
+        std::fs::write(&path, &raw).unwrap();
+
+        let before_len = raw.len();
+        // 打开时应 fail-closed（拒绝篡改过的账本）。
+        assert!(
+            Ledger::open(&root).is_err(),
+            "末行损坏时 open 必须报错，而非静默载入"
+        );
+        // 另一路径：账本已打开后文件被外部损坏，再 append 也必须报错且不截断。
+        let root2 = tmp("corrupt2");
+        let l2 = Ledger::open(&root2).unwrap();
+        for i in 0..2 {
+            let mut e = RawEvent::new(
+                EventType::ToolCall,
+                "s",
+                format!("d{i}"),
+                serde_json::json!({"i": i}),
+            );
+            e.ts_ms = 1_700_000_000_000 + i;
+            l2.append_event(e).unwrap();
+        }
+        let p2 = root2.join("raw.jsonl");
+        let mut raw2 = std::fs::read(&p2).unwrap();
+        let last2 = raw2.len() - 2;
+        raw2[last2] = if raw2[last2] == b'a' { b'b' } else { b'a' };
+        std::fs::write(&p2, &raw2).unwrap();
+        let len2 = raw2.len();
+        let mut e = RawEvent::new(EventType::ToolCall, "s", "after", serde_json::json!({}));
+        e.ts_ms = 1_700_000_000_100;
+        assert!(l2.append_event(e).is_err(), "末行损坏必须报错");
+        assert_eq!(
+            std::fs::read(&p2).unwrap().len(),
+            len2,
+            "不得因损坏而截断清空账本"
+        );
+        let _ = std::fs::remove_dir_all(root);
+        let _ = std::fs::remove_dir_all(root2);
     }
 }

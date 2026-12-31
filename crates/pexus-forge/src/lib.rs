@@ -234,12 +234,25 @@ impl Forge {
     }
 
     /// 隔离测试。
+    ///
+    /// [v0.17.0 Medium] 外部 tester 回调不得在持有 `drafts` 写锁时调用：
+    /// 运行器若需要读回草案（例如展示 diff）会因 parking_lot 锁非重入而永久阻塞，
+    /// 且测试期间所有草案操作都会被卡住。改为「取快照 → 释放锁 → 回调 → 回写」。
     pub fn test(&self, draft_id: &str) -> Result<Draft> {
+        let genome = {
+            let drafts = self.drafts.read();
+            drafts
+                .get(draft_id)
+                .ok_or_else(|| PexusError::NotFound("草案不存在".into()))?
+                .genome
+                .clone()
+        };
+        let results = self.tester.run(&genome, &self.sandbox)?;
         let mut drafts = self.drafts.write();
         let draft = drafts
             .get_mut(draft_id)
-            .ok_or_else(|| PexusError::NotFound("草案不存在".into()))?;
-        draft.test_results = self.tester.run(&draft.genome, &self.sandbox)?;
+            .ok_or_else(|| PexusError::NotFound("草案已不存在".into()))?;
+        draft.test_results = results;
         Ok(draft.clone())
     }
 
@@ -264,28 +277,38 @@ impl Forge {
     }
 
     /// 用户批准 → 签名安装热挂载 → 写 Ledger forge 分支。
+    ///
+    /// [v0.17.0 Medium] 审批回调不得在持有 `drafts` 写锁时调用：审批器最自然的实现
+    /// 就是调用 `present(draft_id)` 展示 diff/风险 —— 持锁回调会自我死锁。
     pub fn approve_and_install(&self, draft_id: &str) -> Result<Genome> {
-        let mut drafts = self.drafts.write();
-        let draft = drafts
-            .get_mut(draft_id)
-            .ok_or_else(|| PexusError::NotFound("草案不存在".into()))?;
-        if !draft.all_passed() {
-            return Err(PexusError::Contract("草案未通过检查/测试，拒绝安装".into()));
-        }
+        let snapshot = {
+            let drafts = self.drafts.read();
+            let draft = drafts
+                .get(draft_id)
+                .ok_or_else(|| PexusError::NotFound("草案不存在".into()))?;
+            if !draft.all_passed() {
+                return Err(PexusError::Contract("草案未通过检查/测试，拒绝安装".into()));
+            }
+            draft.clone()
+        };
         let approved = match &self.approver {
-            Some(a) => a.approve(draft)?,
+            Some(a) => a.approve(&snapshot)?,
             None => false,
         };
         if !approved {
             return Err(PexusError::Policy("用户未批准".into()));
         }
-        draft.approved = true;
-        let mut genome = draft.genome.clone();
+        {
+            let mut drafts = self.drafts.write();
+            if let Some(draft) = drafts.get_mut(draft_id) {
+                draft.approved = true;
+            }
+        }
+        let mut genome = snapshot.genome.clone();
         genome.status = GenomeStatus::Signed;
         genome.signature = Signature::Signed;
         let signature = self.runtime.sign(&genome)?;
         genome.signature_value = Some(signature);
-        drop(drafts);
         self.runtime.install(genome.clone(), Mode::Creative)?;
         self.runtime.activate(&genome.id)?;
         self.emit(

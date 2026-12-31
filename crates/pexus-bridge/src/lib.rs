@@ -484,6 +484,22 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                         } else {
                             structured
                         };
+                        // [v0.17.0 Medium] structuredContent 与 text 共享同一份输出
+                        // 预算：只有 text 受 256 KiB 上限约束时，工具返回超大结构化
+                        // 内容即可绕开"输出有界"承诺（客户端优先消费 structuredContent）。
+                        // 超限时改为仅文本表示，并在结构化侧显式标记。
+                        let structured = if serde_json::to_vec(&structured)
+                            .map(|v| v.len())
+                            .unwrap_or(0)
+                            > MAX_TOOL_OUTPUT_BYTES
+                        {
+                            serde_json::json!({
+                                "truncated": true,
+                                "note": "structuredContent 超过 256 KiB 上限，已省略结构化表示；请使用截断后的 text 或缩小查询范围",
+                            })
+                        } else {
+                            structured
+                        };
                         // [v0.10.0] 工具结果是不可信输入：text 表示剥离隐藏控制符/HTML
                         // 注释并加 UNTRUSTED_TOOL_DATA 围栏，防止间接提示注入。
                         let clean = pexus_types::sanitize_tool_text(&r.content.to_string());
@@ -502,9 +518,16 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                         });
                         // [v0.16.0] 显式告知客户端结构化内容曾被剥离过隐藏内容，
                         // 避免 Agent 把"已被清洗"误当作"原始可信数据"。
+                        // [v0.17.0 High] 标记只能写入 Object：serde_json 对数组/标量
+                        // 用字符串取键会直接 panic（工具返回数组即崩溃整个 stdio 服务）。
+                        // 非对象形态改在顶层放标记，保持结构不变。
                         if structured_stripped {
-                            out["structuredContent"]["__stripped__"] =
-                                serde_json::json!("隐藏控制字符/HTML 注释已剥离");
+                            if out["structuredContent"].is_object() {
+                                out["structuredContent"]["__stripped__"] =
+                                    serde_json::json!("隐藏控制字符/HTML 注释已剥离");
+                            } else {
+                                out["structuredContentStripped"] = serde_json::json!(true);
+                            }
                         }
                         // [v0.12.0] 结果 _meta 携带 serverInfo（规范 SHOULD）：
                         // 网关/审计可识别结果来源服务器，无需额外往返。
@@ -796,12 +819,24 @@ impl<H: RpcHandler + 'static> Bridge<H> {
         let stdin = std::io::stdin();
         let stdout = std::io::stdout();
         let mut out = BufWriterLock(stdout.lock());
-        for line in stdin.lock().lines() {
-            // [agnes-2.5-flash 审查] pexus/halt 必须真正终止服务循环。
+        let mut reader = stdin.lock();
+        let mut buf = String::new();
+        // [v0.17.0 Medium] 旧实现用 `for line in lines()`：迭代器在每次循环开始时
+        // 阻塞读取下一行，halt 标志要等新行到达才会被检查 → 收到 pexus/halt 后
+        // 进程不会退出，而是继续阻塞在 stdin 上（stdio 常驻时永不结束）。
+        // 改为显式循环：处理完即检查 halt，写完响应就退出。
+        loop {
+            buf.clear();
+            let n = reader
+                .read_line(&mut buf)
+                .map_err(|e| PexusError::Io(e.to_string()))?;
+            if n == 0 {
+                break; // EOF
+            }
             if self.is_halted() {
                 break;
             }
-            let line = line.map_err(|e| PexusError::Io(e.to_string()))?;
+            let line = buf.trim_end_matches(['\n', '\r']).to_string();
             if line.trim().is_empty() {
                 continue;
             }
@@ -826,6 +861,10 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                 .write_all(b"\n")
                 .map_err(|e| PexusError::Io(e.to_string()))?;
             out.0.flush().map_err(|e| PexusError::Io(e.to_string()))?;
+            // 响应已写出后再退出（保证 halt 调用方拿得到响应）。
+            if self.is_halted() {
+                break;
+            }
         }
         Ok(())
     }
@@ -850,7 +889,12 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                     let count = active.fetch_add(1, Ordering::SeqCst) + 1;
                     if count > MAX_CONNECTIONS {
                         active.fetch_sub(1, Ordering::SeqCst);
-                        drop(s);
+                        // [v0.17.0 Low] 超限时回 503 而不是静默断开：
+                        // 静默断连让调用方无法区分"服务忙"与"服务已崩"。
+                        let mut s = s;
+                        let _ = s.write_all(
+                            b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
                         continue;
                     }
                     let bridge = Bridge {
@@ -863,8 +907,10 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                     };
                     let active = active.clone();
                     std::thread::spawn(move || {
+                        // [v0.17.0 Low] 用 Drop 守卫递减计数：旧实现是普通语句，
+                        // 连接线程内 panic 会永久泄漏一个槽位（64 次后服务拒绝所有连接）。
+                        let _guard = ActiveGuard(active);
                         let _ = bridge.handle_connection(s);
-                        active.fetch_sub(1, Ordering::SeqCst);
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -872,6 +918,12 @@ impl<H: RpcHandler + 'static> Bridge<H> {
                 }
                 Err(e) => eprintln!("[pexus-bridge] accept 失败: {e}"),
             }
+        }
+        // [v0.17.0 Low] 退出前短暂等待在途连接收尾：`/halt` 先置标志再写响应，
+        // 主循环最多 100ms 就退出 → 进程可能在 200 响应写出前结束。
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while active.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
         Ok(())
     }
@@ -888,6 +940,10 @@ impl<H: RpcHandler + 'static> Bridge<H> {
     fn handle_connection(&self, mut stream: TcpStream) -> Result<()> {
         // 每个连接线程阻塞 read 必须有超时，避免空闲连接长期占满 MAX_CONNECTIONS。
         let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
+        // [v0.17.0 Medium] 写方向同样要设超时：客户端发完请求后不读响应，
+        // 线程会永久阻塞在 write_all 上（槽位泄漏）。
+        let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+        let started = std::time::Instant::now();
         let mut buf = Vec::new();
         let mut temp = [0u8; 4096];
         let header_end;
@@ -895,6 +951,16 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             let n = stream
                 .read(&mut temp)
                 .map_err(|e| PexusError::Io(e.to_string()))?;
+            // [v0.17.0 Medium] slowloris：每次 read 都重新计时，慢速滴流可无限延长。
+            // 这里对 header+body 阶段设总截止时间。
+            if started.elapsed() > CONN_DEADLINE {
+                write_http(
+                    &mut stream,
+                    408,
+                    "{\"error\":\"request deadline exceeded\"}",
+                )?;
+                return Err(PexusError::Budget("连接处理超过总截止时间".into()));
+            }
             if n == 0 {
                 return Ok(());
             }
@@ -931,6 +997,14 @@ impl<H: RpcHandler + 'static> Bridge<H> {
             return Err(PexusError::Budget("HTTP body 超过 1MB".into()));
         }
         while buf.len() - header_end < content_len {
+            if started.elapsed() > CONN_DEADLINE {
+                write_http(
+                    &mut stream,
+                    408,
+                    "{\"error\":\"request deadline exceeded\"}",
+                )?;
+                return Err(PexusError::Budget("读取 body 超过总截止时间".into()));
+            }
             let n = stream
                 .read(&mut temp)
                 .map_err(|e| PexusError::Io(e.to_string()))?;
@@ -1045,6 +1119,15 @@ impl<H: RpcHandler + 'static> Bridge<H> {
 
 struct BufWriterLock<'a>(std::io::StdoutLock<'a>);
 
+/// [v0.17.0 Low] 连接计数守卫：Drop 时递减（panic 展开也会执行）。
+struct ActiveGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 type BTreeMapLower = std::collections::BTreeMap<String, String>;
 
 /// 单连接资源上限：防止 header/body/WS 帧无限缓冲与空闲连接长期占线。
@@ -1052,6 +1135,9 @@ const MAX_HEADER_BYTES: usize = 8 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_WS_FRAME_BYTES: usize = 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// [v0.17.0 Medium] 单个连接读完 header+body 的总截止时间（防 slowloris：
+/// 每次 read 都有 30s 超时，但慢速滴流可以让连接存活数小时、占满 64 个槽位）。
+const CONN_DEADLINE: Duration = Duration::from_secs(20);
 
 /// [v0.5.0] 当前实现的 MCP 协议版本（对齐 2026-07-28 无状态规范）。
 const PROTOCOL_VERSION: &str = "2026-07-28";
@@ -1367,12 +1453,31 @@ fn read_ws_frame(
                 if opcode == 0x8 {
                     return Ok(Some(vec![0x8]));
                 }
+                // [v0.17.0 Medium] 控制帧：Ping(0x9) 必须回 Pong(0xA)，
+                // 旧实现把 Ping 当数据返回 → JSON 解析失败被静默忽略，
+                // 严格校验心跳的客户端会主动断开。
+                if opcode == 0x9 {
+                    write_ws_control(stream, 0xA, &payload)?;
+                    continue;
+                }
+                if opcode == 0xA {
+                    continue;
+                }
                 return Ok(Some(payload));
             }
         }
-        let n = stream
-            .read(temp)
-            .map_err(|e| PexusError::Io(e.to_string()))?;
+        let n = match stream.read(temp) {
+            Ok(n) => n,
+            // [v0.17.0 Medium] 读超时只表示「空闲」，不是致命错误：
+            // 旧实现把超时当 Err 向上传播 → 空闲 30s 的正常 WebSocket 被无条件断开。
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue
+            }
+            Err(e) => return Err(PexusError::Io(e.to_string())),
+        };
         if n == 0 {
             return Ok(None);
         }
@@ -1381,6 +1486,16 @@ fn read_ws_frame(
             return Err(PexusError::Budget("WebSocket 缓冲超过 1MB".into()));
         }
     }
+}
+
+/// 写一个 WebSocket 控制帧（FIN=1；控制帧负载 ≤125 字节，不设扩展长度）。
+fn write_ws_control(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> Result<()> {
+    let mut frame = vec![0x80 | opcode];
+    frame.push(payload.len().min(125) as u8);
+    frame.extend_from_slice(&payload[..payload.len().min(125)]);
+    stream
+        .write_all(&frame)
+        .map_err(|e| PexusError::Io(e.to_string()))
 }
 
 fn write_ws_text(stream: &mut TcpStream, payload: &[u8]) -> Result<()> {
@@ -2423,13 +2538,12 @@ mod tests {
             text.len()
         );
         assert!(text.contains("TRUNCATED"), "应有截断标记");
-        // structuredContent 保留原始结构，不受文本截断影响。
+        // [v0.17.0 Medium] structuredContent 与 text 共享同一份输出预算：
+        // 超限时省略结构化表示并显式标记（此前只限制 text，超大结构化输出
+        // 可绕过 256 KiB 上限，而客户端通常优先消费 structuredContent）。
         assert_eq!(
-            r["result"]["structuredContent"]["text"]
-                .as_str()
-                .unwrap()
-                .len(),
-            MAX_TOOL_OUTPUT_BYTES + 4096
+            r["result"]["structuredContent"]["truncated"],
+            serde_json::json!(true)
         );
     }
 
@@ -2593,6 +2707,111 @@ mod v016_tests {
             msg.len() <= 256 * 1024,
             "错误正文必须截断到 256 KiB 内，实际 {} 字节",
             msg.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod v017_tests {
+    use super::*;
+
+    /// 工具返回**数组**形式的结构化内容，且含隐藏控制符。
+    struct ArrayContentHandler;
+
+    impl RpcHandler for ArrayContentHandler {
+        fn list_tools(&self, _: Mode, _: &str) -> Vec<ToolDescriptor> {
+            vec![]
+        }
+        fn call_tool(
+            &self,
+            _: &str,
+            _: serde_json::Value,
+            _: &CausationContext,
+            _: Mode,
+        ) -> Result<ToolResult> {
+            Ok(ToolResult::success(serde_json::json!([
+                "\u{200B}zero-width-first",
+                "plain"
+            ])))
+        }
+        fn guide(&self, _: &str) -> String {
+            "guide".into()
+        }
+        fn set_mode(&self, _: &str, _: Mode, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn current_mode(&self, _: &str) -> Mode {
+            Mode::Standard
+        }
+    }
+
+    /// [v0.17.0 High] structuredContent 为数组/标量时不得 panic：
+    /// `out["structuredContent"]["__stripped__"] = ...` 对非对象 JSON 会 panic
+    /// （serde_json 的 IndexMut 对非 Object/Null 直接 abort）。
+    /// 一个返回数组且含零宽字符的工具即可让整个 stdio 服务进程崩溃。
+    #[test]
+    fn array_structured_content_with_stripped_chars_does_not_panic() {
+        let b = Bridge::new(Arc::new(ArrayContentHandler), None);
+        let r = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"t","arguments":{},"session":"s","correlation_id":"c"}
+        }));
+        let sc = r["result"]["structuredContent"].to_string();
+        assert!(!sc.contains('\u{200B}'), "数组内零宽字符必须被剥离: {sc}");
+        // 非对象形态无法内嵌标记，改在顶层显式告知「已剥离过」。
+        assert!(
+            r["result"]["structuredContentStripped"] == serde_json::json!(true),
+            "非对象 structuredContent 必须在顶层标记剥离状态"
+        );
+    }
+
+    /// 工具返回超大结构化内容。
+    struct HugeStructuredHandler;
+
+    impl RpcHandler for HugeStructuredHandler {
+        fn list_tools(&self, _: Mode, _: &str) -> Vec<ToolDescriptor> {
+            vec![]
+        }
+        fn call_tool(
+            &self,
+            _: &str,
+            _: serde_json::Value,
+            _: &CausationContext,
+            _: Mode,
+        ) -> Result<ToolResult> {
+            Ok(ToolResult::success(serde_json::json!({
+                "rows": vec!["X".repeat(1024); 400],
+            })))
+        }
+        fn guide(&self, _: &str) -> String {
+            "guide".into()
+        }
+        fn set_mode(&self, _: &str, _: Mode, _: bool) -> Result<()> {
+            Ok(())
+        }
+        fn current_mode(&self, _: &str) -> Mode {
+            Mode::Standard
+        }
+    }
+
+    /// [v0.17.0 Medium] structuredContent 必须有界：客户端优先消费结构化内容，
+    /// 只限制 text 时超大结构化输出可直接绕过 256 KiB 输出预算。
+    #[test]
+    fn structured_content_is_bounded() {
+        let b = Bridge::new(Arc::new(HugeStructuredHandler), None);
+        let r = b.handle(&serde_json::json!({
+            "jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"t","arguments":{},"session":"s","correlation_id":"c"}
+        }));
+        let sc = r["result"]["structuredContent"].to_string();
+        assert!(
+            sc.len() < 1024,
+            "超大 structuredContent 必须被收缩，实际 {} 字节",
+            sc.len()
+        );
+        assert!(
+            r["result"]["structuredContent"]["truncated"] == serde_json::json!(true),
+            "必须显式标记 truncated"
         );
     }
 }

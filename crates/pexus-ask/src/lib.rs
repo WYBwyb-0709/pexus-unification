@@ -109,6 +109,12 @@ impl AskService {
     }
 
     /// 从 Shell/Tray/CLI/MCP 提交响应。
+    ///
+    /// [v0.17.0 Medium] 必须针对**真实存在且尚未应答**的 Ask 提交：
+    /// 旧实现接受任意 id 并覆盖已有记录 → 可把先前的 accepted:false 改写为 true
+    /// （篡改审计结论），或对不存在的 id 注入审计事件。
+    /// 响应事件的 CausationContext 也必须沿用请求的 correlation_id/session，
+    /// 否则响应无法与请求在账本中关联（跨端审计断链）。
     pub fn respond(
         &self,
         id: &str,
@@ -117,6 +123,12 @@ impl AskService {
         decided_by: &str,
     ) -> Result<AskResponse> {
         let answer = answer.into();
+        // 必须能对应到待应答的请求。
+        let Some(queued) = self.queue.read().get(id).cloned() else {
+            return Err(PexusError::NotFound(format!(
+                "未知或已关闭的 Ask 请求: {id}"
+            )));
+        };
         let resp = AskResponse {
             id: id.to_string(),
             answer,
@@ -124,12 +136,31 @@ impl AskService {
             timed_out: false,
             at_ms: chrono::Utc::now().timestamp_millis(),
         };
+        // 检查与写入在同一临界区，杜绝并发重复响应（后者覆盖前者结论）。
+        {
+            let mut responses = self.responses.write();
+            if responses.contains_key(id) {
+                return Err(PexusError::Conflict(format!(
+                    "Ask 请求已存在响应，拒绝覆盖: {id}"
+                )));
+            }
+            responses.insert(id.to_string(), resp.clone());
+        }
         if let Some(tx) = self.responders.read().get(id) {
             let _ = tx.send(resp.clone());
         }
-        self.responses.write().insert(id.to_string(), resp.clone());
         self.queue.write().remove(id);
-        let ctx = CausationContext::default();
+        // 沿用请求上下文，保持请求-响应在账本上可关联。
+        let ctx = CausationContext {
+            correlation_id: queued.request.correlation_id.clone(),
+            causation_id: id.to_string(),
+            session: queued.request.session.clone(),
+            mode: pexus_types::Mode::Standard,
+            agent_id: "main".into(),
+            plugin: None,
+            remote_host: None,
+            remote_span: false,
+        };
         self.emit(
             EventType::AskResponse,
             &ctx,
@@ -162,9 +193,16 @@ impl AskService {
         self.responses.read().get(id).cloned()
     }
 
-    ///  clears 已处理请求（保留响应记录）。
+    /// 清除已处理的请求（保留响应记录）。
+    ///
+    /// [v0.17.0 Medium] 旧实现 `queue.clear()` 会把**尚未应答**的待处理 Ask
+    /// 一并删除：正在 `ask_blocking` 等待的请求永远收不到响应（只能死等到超时），
+    /// 未阻塞的 Ask 静默丢失且不产生任何事件。现在只移除已有响应记录的条目。
     pub fn clear_processed(&self) {
-        self.queue.write().clear();
+        let responses = self.responses.read();
+        self.queue
+            .write()
+            .retain(|id, _| !responses.contains_key(id));
     }
 }
 
@@ -231,5 +269,80 @@ mod tests {
         s.ask(low, 1).unwrap();
         s.ask(high, 9).unwrap();
         assert_eq!(s.pending()[0].request.id, "high");
+    }
+}
+
+#[cfg(test)]
+mod v017_tests {
+    use super::*;
+
+    /// [v0.17.0 Medium] clear_processed 不得丢弃尚未应答的 Ask：
+    /// 旧实现 queue.clear() 让阻塞等待者永等，未阻塞请求静默丢失。
+    #[test]
+    fn clear_processed_keeps_pending_asks() {
+        let s = AskService::new();
+        let pending = AskRequest::new("仍在等待?", AskKind::Confirm, "s", "c");
+        let pending_id = pending.id.clone();
+        s.ask(pending, 1).unwrap();
+        // 另一条已被应答。
+        let mut answered = AskRequest::new("已答?", AskKind::Confirm, "s", "c");
+        answered.id = "answered".into();
+        s.ask(answered, 1).unwrap();
+        s.respond("answered", "yes", true, "user").unwrap();
+
+        s.clear_processed();
+        assert!(
+            s.pending().iter().any(|q| q.request.id == pending_id),
+            "未应答的 Ask 不得被清除"
+        );
+        assert!(
+            !s.pending().iter().any(|q| q.request.id == "answered"),
+            "已应答的 Ask 应被清除"
+        );
+    }
+
+    /// [v0.17.0 Medium] 不得覆盖已有响应（此前可把 accepted:false 改写为 true）。
+    #[test]
+    fn respond_cannot_overwrite_existing_decision() {
+        let s = AskService::new();
+        let mut req = AskRequest::new("批准?", AskKind::Approve, "s", "c");
+        req.id = "a1".into();
+        s.ask(req, 1).unwrap();
+        s.respond("a1", "deny", false, "user").unwrap();
+        assert!(
+            s.respond("a1", "allow", true, "user").is_err(),
+            "重复响应必须被拒绝（不得篡改既有结论）"
+        );
+        assert!(!s.response("a1").unwrap().accepted);
+    }
+
+    /// [v0.17.0 Medium] 不得对未知 id 注入响应/审计事件。
+    #[test]
+    fn respond_rejects_unknown_id() {
+        let s = AskService::new();
+        assert!(s.respond("does-not-exist", "allow", true, "user").is_err());
+        assert!(s.response("does-not-exist").is_none());
+    }
+
+    /// [v0.17.0 Medium] 响应事件必须继承请求的 correlation_id/session。
+    #[test]
+    fn respond_event_inherits_request_context() {
+        let s = AskService::new();
+        let events = Arc::new(std::sync::Mutex::new(Vec::<RawEvent>::new()));
+        let sink = events.clone();
+        s.set_event_sink(Arc::new(move |e: RawEvent| {
+            sink.lock().unwrap().push(e);
+        }));
+        let mut req = AskRequest::new("批准?", AskKind::Approve, "sess-9", "corr-9");
+        req.id = "a2".into();
+        s.ask(req, 1).unwrap();
+        s.respond("a2", "allow", true, "user").unwrap();
+        let evs = events.lock().unwrap();
+        let resp_ev = evs
+            .iter()
+            .find(|e| matches!(e.event_type, EventType::AskResponse))
+            .expect("必须产生 AskResponse 事件");
+        assert_eq!(resp_ev.correlation_id, "corr-9");
+        assert_eq!(resp_ev.session, "sess-9");
     }
 }

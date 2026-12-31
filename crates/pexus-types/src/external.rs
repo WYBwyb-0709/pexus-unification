@@ -359,17 +359,32 @@ impl RemoteTarget {
         const DANGEROUS_ARGS: &[&str] = &[
             "-c",
             "--config",
+            "--config-env",
             "--exec-path",
             "--upload-pack",
             "--receive-pack",
             "-exec",
+            "-execdir",
+            "-ok",
+            "-okdir",
             "--checkpoint-action",
             "--to-command",
             "--output-fd",
             "--script",
         ];
         for tok in trimmed.split_whitespace() {
-            if DANGEROUS_ARGS.iter().any(|d| tok == *d) {
+            // [v0.17.0 High] 参数形态必须归一化后再比对，否则
+            // `git --exec-path=/tmp/evil`、`--config-env=K=V`、`find -execdir id +`
+            // 都能绕过精确 token 匹配（v0.16 的拦截只覆盖独立 token）。
+            let opt = tok.split('=').next().unwrap_or(tok);
+            if DANGEROUS_ARGS.iter().any(|d| opt == *d) {
+                return false;
+            }
+            // 短选项与参数粘连：`-cprint(1)` / `-cimport os` 等价于 `-c ...`。
+            if DANGEROUS_ARGS
+                .iter()
+                .any(|d| d.len() == 2 && opt.len() > 2 && opt.starts_with(d))
+            {
                 return false;
             }
             // `alias.x=!cmd` / `x=!cmd` 形式的内联配置同样可执行 shell。
@@ -679,6 +694,17 @@ mod tests {
             "python -c print(1)",
             "find . -exec id",
             "git -c core.sshCommand=!id",
+            // [v0.17.0 High] `--opt=value` 形态与 -execdir 曾绕过精确 token 匹配。
+            "git --exec-path=/tmp/evil status",
+            "git --upload-pack=/tmp/evil status",
+            "git --receive-pack=/tmp/evil status",
+            "git --config-env=core.pager=!id log",
+            "git --checkpoint-action=exec=sh status",
+            "find . -execdir id +",
+            "find . -ok id +",
+            "find . -okdir id +",
+            "python -cimport os",
+            "tar --to-command=sh -xf a.tar",
         ] {
             assert!(!t.command_allowed(bad), "应拒绝参数注入: {bad:?}");
         }

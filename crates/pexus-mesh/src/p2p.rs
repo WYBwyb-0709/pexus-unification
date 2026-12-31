@@ -23,12 +23,27 @@ enum WireFrame {
 }
 
 /// P2P 节点：监听一端、主动连接对端。
+/// [v0.17.0 Medium] P2P 入站并发连接上限。
+const MAX_INBOUND_CONNECTIONS: usize = 128;
+
 pub struct P2pNode {
     identity: Arc<Identity>,
     /// 已握手并验证过的对端公钥 -> 地址（内存路由表）。
     peers: RwLock<Vec<(String, String)>>,
     /// 已接收消息 ID（去重）。
     seen: RwLock<Vec<String>>,
+}
+
+/// 入站连接结束（含 panic/错误早退）时清理 peer 地址登记。
+struct PeerAddrGuard<'a> {
+    node: &'a P2pNode,
+    addr: String,
+}
+
+impl Drop for PeerAddrGuard<'_> {
+    fn drop(&mut self) {
+        self.node.forget_peer_addr(&self.addr);
+    }
 }
 
 impl P2pNode {
@@ -111,13 +126,25 @@ impl P2pNode {
             .to_string();
         let deliver = Arc::new(deliver);
         let this = self.clone();
+        // [v0.17.0 Medium] 入站并发上限：旧实现每个 accept 都无条件 spawn，
+        // 任意可达对端可开连接洪泛（每个连接占任务+fd，握手期长达 8s）→ 资源耗尽。
+        let inbound = Arc::new(tokio::sync::Semaphore::new(MAX_INBOUND_CONNECTIONS));
         tokio::spawn(async move {
             loop {
                 match listener.accept().await {
                     Ok((stream, peer_addr)) => {
+                        let permit = match inbound.clone().try_acquire_owned() {
+                            Ok(p) => p,
+                            Err(_) => {
+                                eprintln!("[pexus-mesh] 入站并发已达上限，拒绝新连接");
+                                drop(stream);
+                                continue;
+                            }
+                        };
                         let this = this.clone();
                         let deliver = deliver.clone();
                         tokio::spawn(async move {
+                            let _permit = permit;
                             if let Err(e) = this
                                 .handle_incoming(stream, peer_addr.to_string(), deliver)
                                 .await
@@ -163,6 +190,12 @@ impl P2pNode {
         )
         .await?;
         self.remember_peer(peer_pub.clone(), addr.clone());
+        // [v0.17.0 Medium] 用 Drop 守卫保证任何错误早退路径也会清理 peer 地址
+        // （旧实现只在正常结束时 forget_peer_addr，`return Err` 会留下陈旧条目）。
+        let _peer_guard = PeerAddrGuard {
+            node: self,
+            addr: addr.clone(),
+        };
 
         // 逐帧收消息。
         loop {
@@ -192,7 +225,6 @@ impl P2pNode {
                 WireFrame::Ack { .. } => {}
             }
         }
-        self.forget_peer_addr(&addr);
         Ok(())
     }
 

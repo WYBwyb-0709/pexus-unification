@@ -119,9 +119,17 @@ pub enum Translation {
 }
 
 /// 全局 OpaqueCall 开关。
-#[derive(Default)]
 pub struct OpaquePolicy {
     enabled: RwLock<bool>,
+}
+
+/// [v0.17.0 Low] `derive(Default)` 会让 enabled=false（与 `new()` 相反）：
+/// 任何 `Default::default()` 构造的组合根都会把未镜像调用硬拒绝，
+/// 而不是按设计降级为 OpaqueCall 记录。
+impl Default for OpaquePolicy {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl OpaquePolicy {

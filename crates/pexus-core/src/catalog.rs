@@ -128,6 +128,9 @@ pub struct ToolCatalog {
     snapshots: RwLock<BTreeMap<SessionId, CapabilitySnapshot>>,
     /// 会话创建顺序（用于有界淘汰最旧会话）。
     session_order: RwLock<VecDeque<SessionId>>,
+    /// [v0.17.0 Medium] 已因容量被淘汰的会话 id：这些会话的基线快照已不存在，
+    /// 必须按 fail-closed 处理（不得回退为「无基线=放行」）。
+    evicted: RwLock<BTreeSet<SessionId>>,
     meta: Vec<ToolDescriptor>,
 }
 
@@ -138,6 +141,11 @@ pub struct ToolCatalog {
 /// 让内存无界增长（每会话放大 O(工具数)）。会话关闭时虽会清理，但未关闭的
 /// 会话会一直驻留，故必须设硬上限。
 const MAX_SESSIONS: usize = 1_000;
+
+/// [v0.17.0 Medium] 被淘汰会话 id 的记忆上限（防止该集合自身无界增长）。
+/// 只有超过此数量的淘汰才会开始遗忘最旧的淘汰记录——攻击者需持续制造
+/// 数万次会话淘汰才能把目标 id 挤出去，成本远高于收益。
+const MAX_EVICTED: usize = 65_536;
 
 impl Default for ToolCatalog {
     fn default() -> Self {
@@ -152,6 +160,7 @@ impl ToolCatalog {
             sessions: RwLock::new(BTreeMap::new()),
             snapshots: RwLock::new(BTreeMap::new()),
             session_order: RwLock::new(VecDeque::new()),
+            evicted: RwLock::new(BTreeSet::new()),
             meta: meta_tools(),
         }
     }
@@ -198,15 +207,28 @@ impl ToolCatalog {
     /// 保证内存占用有硬上限。
     fn track_session_order(&self, session: &str) {
         let mut order = self.session_order.write();
-        if !order.iter().any(|s| s == session) {
-            order.push_back(session.to_string());
+        // [v0.17.0 Medium] LRU：已被使用的会话移到队尾（此前纯 FIFO 会把
+        // 仍在活跃使用的会话淘汰掉，导致其 rug-pull 基线丢失）。
+        if let Some(pos) = order.iter().position(|s| s == session) {
+            order.remove(pos);
         }
+        order.push_back(session.to_string());
+        self.evicted.write().remove(session);
         while order.len() > MAX_SESSIONS {
             let Some(oldest) = order.pop_front() else {
                 break;
             };
             self.sessions.write().remove(&oldest);
             self.snapshots.write().remove(&oldest);
+            // 记住被淘汰的 id：其基线已丢失，verify_definitions 必须 fail-closed。
+            let mut ev = self.evicted.write();
+            ev.insert(oldest);
+            while ev.len() > MAX_EVICTED {
+                let Some(first) = ev.iter().next().cloned() else {
+                    break;
+                };
+                ev.remove(&first);
+            }
         }
     }
 
@@ -232,7 +254,16 @@ impl ToolCatalog {
     pub fn verify_definitions(&self, session: &str) -> Result<()> {
         let baseline = match self.snapshots.read().get(session) {
             Some(s) => s.definition_hash.clone(),
-            None => return Ok(()),
+            None => {
+                // [v0.17.0 Medium] 会话基线被容量淘汰后不得静默回退为"无基线=放行"
+                // （那会让 rug-pull 防护凭空消失）：要求重新 initialize 会话。
+                if self.evicted.read().contains(session) {
+                    return Err(pexus_types::PexusError::Contract(format!(
+                        "会话 {session} 的基线快照已因容量被淘汰，请重新初始化会话后再调用"
+                    )));
+                }
+                return Ok(());
+            }
         };
         let current = self.current_definition_hash();
         if current != baseline {
@@ -264,6 +295,9 @@ impl ToolCatalog {
             .or_default()
             .expanded
             .clear();
+        // [v0.17.0 Medium] 该路径也会建表项，必须同样受 MAX_SESSIONS 约束
+        // （否则可经 refresh 绕过会话数上限）。
+        self.track_session_order(session);
     }
 
     /// 会话结束收缩：清空 PTC 展开。
@@ -308,6 +342,9 @@ impl ToolCatalog {
                             }
                         }
                     }
+                } else if self.evicted.read().contains(session) {
+                    // [v0.17.0 Medium] 基线已被容量淘汰 → 不回退为"全量启用工具"
+                    // （那会让未审批的新工具直接可见），仅保留元工具。
                 } else {
                     for t in tools.values().filter(|t| t.enabled) {
                         out.push(t.clone());
@@ -397,6 +434,8 @@ impl ToolCatalog {
             .or_default()
             .expanded
             .insert(name.to_string());
+        // [v0.17.0 Medium] enable 也会创建会话表项，同样纳入上限管理。
+        self.track_session_order(session);
         Ok(())
     }
 
@@ -654,5 +693,58 @@ mod tests {
             c.init_session("same", 1);
         }
         assert_eq!(c.session_order.read().len(), 1);
+    }
+
+    /// [v0.17.0 Medium] 活跃会话被容量淘汰后不得静默回退为「无基线=放行」：
+    /// 必须拒绝并要求重新初始化（否则 rug-pull 防护凭空失效）。
+    #[test]
+    fn evicted_session_fails_closed() {
+        let c = ToolCatalog::new();
+        c.init_session("victim", 1);
+        for i in 0..MAX_SESSIONS {
+            c.init_session(&format!("flood{i}"), 1);
+        }
+        assert!(c.snapshot("victim").is_none(), "victim 应已被淘汰");
+        assert!(
+            c.verify_definitions("victim").is_err(),
+            "被淘汰会话必须 fail-closed"
+        );
+        // 重新初始化后恢复可用。
+        c.init_session("victim", 1);
+        assert!(c.verify_definitions("victim").is_ok());
+    }
+
+    /// [v0.17.0 Medium] 活跃会话被再次使用时应按 LRU 续期，不被新会话挤出。
+    #[test]
+    fn recently_used_session_survives_eviction() {
+        let c = ToolCatalog::new();
+        c.init_session("hot", 1);
+        // 加满到上限。
+        for i in 0..(MAX_SESSIONS - 1) {
+            c.init_session(&format!("s{i}"), 1);
+        }
+        // hot 仍在；再次使用（续期到队尾）。
+        c.init_session("hot", 1);
+        c.init_session("newcomer", 1);
+        assert!(
+            c.snapshot("hot").is_some(),
+            "刚被使用的会话不应被淘汰（LRU）"
+        );
+    }
+
+    /// [v0.17.0 Medium] enable / refresh_snapshot 也会建会话表项，必须计入上限。
+    #[test]
+    fn enable_and_refresh_respect_session_cap() {
+        let c = ToolCatalog::new();
+        // refresh_snapshot 创建 MAX_SESSIONS + 20 个会话。
+        for i in 0..(MAX_SESSIONS + 20) {
+            c.refresh_snapshot(&format!("r{i}"), 1);
+        }
+        assert!(
+            c.session_order.read().len() <= MAX_SESSIONS,
+            "refresh_snapshot 必须受上限约束"
+        );
+        // 最早的那个应被淘汰。
+        assert!(c.snapshot("r0").is_none());
     }
 }

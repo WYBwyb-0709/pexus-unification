@@ -151,8 +151,11 @@ impl NostrRelay {
     where
         F: Fn(MeshMessage) + Send + Sync + 'static,
     {
-        let (ws, _) = connect_async(&self.url)
+        // [v0.17.0 Medium] 连接与读循环都必须有超时：relay 接受 TCP 后卡在握手、
+        // 或连接静默中断但不发 FIN 时，旧实现会永久挂起 → 该 relay 通道永不重连。
+        let (ws, _) = tokio::time::timeout(Duration::from_secs(8), connect_async(&self.url))
             .await
+            .map_err(|_| PexusError::Io("Nostr relay 连接超时".into()))?
             .map_err(|e| PexusError::Io(format!("Nostr relay 连接失败: {e}")))?;
         let (mut write, mut read) = ws.split();
         let sub_id = "pexus-mesh";
@@ -166,7 +169,18 @@ impl NostrRelay {
             .map_err(|e| PexusError::Io(format!("发送 REQ 失败: {e}")))?;
 
         let handle = Arc::new(handle);
-        while let Some(msg) = read.next().await {
+        loop {
+            // 空闲超时：超时视为半开连接，返回 Err 让外层退避重连。
+            let next = tokio::time::timeout(Duration::from_secs(60), read.next()).await;
+            let msg = match next {
+                Err(_) => {
+                    return Err(PexusError::Io(
+                        "Nostr 订阅空闲超时（疑似半开连接），触发重连".into(),
+                    ))
+                }
+                Ok(None) => break,
+                Ok(Some(m)) => m,
+            };
             let text = match msg {
                 Ok(WsMessage::Text(t)) => t,
                 Ok(WsMessage::Ping(p)) => {

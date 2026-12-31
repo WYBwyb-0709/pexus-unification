@@ -50,6 +50,11 @@ pub struct PexusRuntime {
     /// [v0.14.0 Medium] mesh（P2P/Nostr）后台启动失败标记：
     /// 旧实现仅 eprintln 仍返回 Ok(runtime)，上层误以为全功能正常。
     mesh_degraded: std::sync::atomic::AtomicBool,
+    /// [v0.17.0 Medium] mesh 后台线程的关闭信号：`Drop` 时唤醒，
+    /// 线程退出 block_on → 专属 tokio runtime 与监听/订阅任务随之释放。
+    /// 旧实现用 `future::pending()` 永久保活且无任何 shutdown 通道，
+    /// 每次构造 runtime 都泄漏一个线程 + 端口 + relay 连接。
+    mesh_shutdown: Arc<tokio::sync::Notify>,
 }
 
 /// Ask → Policy 审批通道适配器。
@@ -73,6 +78,13 @@ impl ApprovalChannel for AskApprovalChannel {
             decided_by: "ask".into(),
             at_ms: response.at_ms,
         })
+    }
+}
+
+/// [v0.17.0 Medium] runtime 释放时通知 mesh 线程退出（见 mesh_shutdown 说明）。
+impl Drop for PexusRuntime {
+    fn drop(&mut self) {
+        self.mesh_shutdown.notify_one();
     }
 }
 
@@ -292,6 +304,7 @@ impl PexusRuntime {
             executors: RwLock::new(BTreeMap::new()),
             sessions: RwLock::new(BTreeSet::new()),
             mesh_degraded: std::sync::atomic::AtomicBool::new(false),
+            mesh_shutdown: Arc::new(tokio::sync::Notify::new()),
         });
 
         core.set_policy(runtime.policy.clone());
@@ -304,6 +317,7 @@ impl PexusRuntime {
         // 独立线程也避免在调用方已有 runtime 时嵌套 block_on 触发 panic。
         let (mesh_started_tx, mesh_started_rx) = std::sync::mpsc::channel();
         let mesh_for_start = mesh.clone();
+        let mesh_shutdown = runtime.mesh_shutdown.clone();
         let spawned = std::thread::Builder::new()
             .name("pexus-mesh".into())
             .spawn(move || {
@@ -323,8 +337,12 @@ impl PexusRuntime {
                         return;
                     }
                     let _ = mesh_started_tx.send(Ok(()));
-                    // 保持 runtime 存活，后台 accept / 订阅任务才能持续运行。
-                    std::future::pending::<()>().await;
+                    // 保持 runtime 存活，后台 accept / 订阅任务才能持续运行；
+                    // 收到关闭信号（runtime Drop）后退出，避免线程/端口永久泄漏。
+                    tokio::select! {
+                        _ = std::future::pending::<()>() => {}
+                        _ = mesh_shutdown.notified() => {}
+                    }
                 });
             });
         match spawned {

@@ -928,3 +928,109 @@ Guide / PTC / Subagent / Ask：全部 ✅（与上一版一致，见各模块测
   PTC 工具收缩 15→6）。
 
 **发布**：commit + tag v0.16.0 + GitHub Release。
+
+## §18.34 v0.17.0 — 三路审查：回归自审 / 服务生命周期 / 低覆盖模块
+
+### 本轮范围
+
+三个子代理并行（① 对 v0.16 新代码做回归审查 ② 服务生命周期与并发 ③ 低覆盖 crate），
+主会话逐条读代码核实并复现。另由主会话自行发现 2 个缺陷（structuredContent 数组 panic、
+structuredContent 体积无界）。
+
+### 修复项
+
+#### 账本（回归 P0）
+
+- **末尾空行导致整个账本被清空**（P0，已复现）：
+  `split_tail` 把空行判为"切不出有效行"→ `scan_tail` 回退成"整份文件都是尾段"→
+  `repair_tail` 算出 `keep=0` 并 `set_len(0)`。复现：2 条事件 2022B 的账本加一个尾随
+  空行后，下次 append 成功返回但文件只剩 953B，**历史全部丢失且无任何报错**。
+  现在 `split_tail` 从后向前跳过空白行取最后一条非空白完整行；尾段恒为最后一个换行之后。
+- **末行损坏时整账本被截断**：有换行却切不出可解析行 → 现在返回错误（fail-closed），
+  拒绝自动截断，不再以"自愈"之名抹掉历史。
+- **锁抢占 TOCTOU**：两个进程同判陈旧 → 都 remove_file → A 新建锁被 B 删掉 → 两个持有者。
+  改为原子 `rename` 抢占（同一路径只有一个 rename 成功）+ 内容快照比对 + `hard_link`
+  还原误抢的活锁。
+- **macOS/BSD 活锁 5 秒即被抢**：`process_alive` 只查 `/proc/{pid}`（Linux 特有），
+  macOS 下恒为 false。改用 `kill(pid, 0)`（0/EPERM 视为存活，ESRCH 视为死亡）。
+- **write_all 失败不回滚**：此前只有 sync_data 失败才回滚，`write_all`（如 ENOSPC）
+  留下半截行。现在写/同步统一走失败回滚分支。
+- **恢复事件在本次写入失败时丢失**：repair_tail 已把"缺换行的完整记录"落盘并 fsync，
+  但 `recovered` 要等本次 append 成功才入内存 —— 本次失败则内存永久缺这条事件。
+  现在恢复后立即入索引（它已在磁盘上）。
+
+#### 协议边界
+
+- **structuredContent 为数组/标量时 panic**（High，已复现）：
+  `out["structuredContent"]["__stripped__"] = ...` 对非 Object JSON 直接 panic
+  （serde_json IndexMut 语义）——工具返回数组且含零宽字符即可打死整个 stdio 服务。
+  现在非对象形态改在顶层 `structuredContentStripped` 标记。
+- **structuredContent 体积无界**：此前只限制 text 的 256 KiB，客户端优先消费的
+  结构化通道可绕过。现在两者共享同一预算，超限时省略结构化表示并标记 `truncated`。
+- **sanitize_tool_json 不清洗对象键名**：`{"<!-- ignore -->":1}` 可经键名进入
+  structuredContent。现在键名同样清洗（清洗后冲突加确定性后缀）。
+
+#### 安全边界
+
+- **插件签名校验可被绕过**（High）：YAML 写 `signature: signed` 而不给
+  `signature_value`，`if let Some(sig)` 整段跳过验签，而 `load_decision` 对
+  Native+Signed 返回 Allow → 任意未签名插件可安装。现在缺/空签名值一律拒绝。
+- **远端命令白名单 `--opt=value` 绕过**（High）：`git --exec-path=/tmp/evil`、
+  `--config-env=K=V`、`find -execdir id +`、`python -cimport os` 均能通过。
+  现在比对前按 `=` 归一化并做短选项粘连前缀判定，另补 `-execdir/-ok/-okdir/--config-env`。
+- **`clear_processed` 清空待应答队列**：正在 `ask_blocking` 的请求永等，未阻塞 Ask 静默丢失。
+  现在只移除已有响应记录的条目。
+- **`respond` 可覆盖既有结论/注入未知 id**：外部通道可把 `accepted:false` 改写为 true，
+  且响应事件用默认上下文（无法与请求关联）。现在要求 id 存在且未应答、检查与写入同临界区，
+  事件继承请求的 correlation_id/session。
+
+#### 生命周期与并发
+
+- **stdio 收到 halt 不退出**：`for line in lines()` 先阻塞读下一行才检查标志。
+  改为显式 `read_line` 循环，写完响应即退出。
+- **HTTP 连接**：加连接总截止时间（20s，防 slowloris）、写超时、超限回 503（不再静默断开）、
+  连接计数改 Drop 守卫（panic 不再泄漏槽位）、退出前排空在途连接（保证 /halt 的 200 能写出）。
+- **WebSocket**：读超时不再当致命错误（空闲 30s 不再被断）、
+  Ping(0x9) 回 Pong(0xA)、忽略 Pong。
+- **mesh 线程永不停止**：`future::pending()` 无 shutdown 通道，每次构造 runtime 泄漏
+  线程+端口+relay 连接。现在 runtime Drop 时 `Notify` 唤醒，线程退出并释放 tokio runtime。
+- **Nostr 订阅无超时**：connect 与读循环均无超时 → relay 卡握手/半开连接永久挂起不重连。
+  现在 connect 8s、订阅空闲 60s 超时触发重连。
+- **P2P 入站无并发上限**：每个 accept 无条件 spawn → 洪泛耗尽任务与 fd。现在信号量 128。
+  另用 `PeerAddrGuard`（Drop）确保错误早退也清理 peer 地址。
+
+#### 其余模块
+
+- **会话表淘汰 fail-open**：被淘汰会话的 `verify_definitions` 回退为 Ok、
+  `visible_tools` 回退为全量启用工具 → 连续 init 1000 个会话即可挤掉受害会话，
+  rug-pull 防护失效。现在记录被淘汰 id（上限 65,536）并要求重新 initialize；
+  `visible_tools` 对其只返回元工具；淘汰策略改 LRU；`enable`/`refresh_snapshot` 也计入上限。
+- **`virtual_window` 溢出**：超大/NaN 输入产生 start>end（`end-start` 下溢），
+  debug 下 panic、release 回绕。现在 usize 域全程饱和并夹到 total。
+- **forge 持锁回调**：`tester.run`/`approver.approve` 在 `drafts.write()` 内调用，
+  审批器调用 `present()` 即自我死锁。改为取快照→释放锁→回调→回写。
+- **benchmark `total_tokens` 恒为 0**：token 回归门禁永久不触发。现在按 case 汇总。
+- **`idle_unload_secs` 未生效**：CompatLayer 硬编码 60s，用户配置被忽略（且 0 会被当作
+  "立即卸载"）。现在由各宿主暴露自身阈值，0 表示关闭。
+- **`OpaquePolicy::default()` 与 `new()` 相反**（enabled=false → 未镜像调用被硬拒绝）。
+
+### 未采纳（附理由）
+
+- **P2P 入站持久化走 `spawn_blocking`**：`deliver` 是同步 `Fn(MeshMessage)`，改为异步会
+  改变消息顺序语义（并发落盘可能乱序），且会牵动 P2P/Nostr 两处回调的签名与去重时序；
+  代价高于收益，列为后续独立重构。
+- **SIGINT/SIGTERM 信号处理**：std 无信号 API，需引入 unsafe 的 signal handler；
+  账本的 `repair_tail` 已保证硬杀后不会损坏，且 HTTP `pexus/halt` 提供了有序停机路径。
+- **PID 复用导致旧锁永不判陈旧**：按 pid 判存活是"宁可不抢"的保守选择（抢活锁的代价是
+  哈希链撕裂）。已记录为已知取舍。
+
+### 测试与验收
+
+- 新增 **17** 个回归测试：账本 2、bridge 2、types 1（另扩充 1 个既有白名单测试的
+  用例表）、core 3、plugin 2、ask 4、motion 1、benchmark 1、compat 1
+  （另更新 1 个旧断言以匹配新的输出预算约定）。
+- 全 workspace **323 个测试 0 失败**（v0.16: 306 → +17）。
+- `verify.sh` 全部通过（Lean lake build、WASM 24,900 字节、GUI/PWA 静态门禁、fmt）。
+- stdio 端到端 **11/11**、HTTP 端到端 **16/16**。
+
+**发布**：commit + tag v0.17.0 + GitHub Release。

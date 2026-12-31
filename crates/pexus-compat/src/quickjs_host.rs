@@ -274,6 +274,10 @@ impl HostAdapter for QuickJsHost {
         self.plugins.read().get(plugin_id).map(|e| e.last_used)
     }
 
+    fn idle_unload_secs(&self) -> u64 {
+        self.limits.idle_unload_secs
+    }
+
     fn sweep_idle(&self, secs: u64) -> Vec<String> {
         let threshold = Duration::from_secs(secs);
         let mut plugins = self.plugins.write();

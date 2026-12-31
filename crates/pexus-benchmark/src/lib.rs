@@ -222,6 +222,8 @@ impl BenchmarkRunner {
         } else {
             cases.iter().filter(|c| c.success).count() as f64 / cases.len() as f64
         };
+        // [v0.17.0 Medium] 旧实现写死 0 → compare() 的 token 门禁永久不触发。
+        let total_tokens: u64 = cases.iter().map(|c| c.tokens).sum();
         let result = SuiteResult {
             suite: suite_name.into(),
             seed: config.seed,
@@ -231,7 +233,7 @@ impl BenchmarkRunner {
             cases,
             p95_latency_ms: p95,
             success_rate,
-            total_tokens: 0,
+            total_tokens,
         };
         self.results
             .write()
@@ -375,6 +377,38 @@ mod tests {
         r.set_baseline("core", result.clone());
         r.run("core", &BenchmarkConfig::default()).unwrap();
         assert!(r.compare("core").unwrap().passed);
+    }
+
+    /// [v0.17.0 Medium] total_tokens 必须汇总各 case：写死 0 会让 token 回归门禁永久失效。
+    #[test]
+    fn total_tokens_are_aggregated_and_gate_fires() {
+        let r = runner_with_suite();
+        let baseline = r.run("core", &BenchmarkConfig::default()).unwrap();
+        assert_eq!(baseline.total_tokens, 10, "必须累加 case 的 tokens");
+        r.set_baseline("core", baseline.clone());
+
+        // 当前 tokoken 比基线高 50% → 必须判为回归。
+        let r2 = BenchmarkRunner::new();
+        r2.register(Suite::new("core").add(FnCase::new("fast", |_| {
+            Ok(CaseResult {
+                name: "fast".into(),
+                latency_ms: 1.0,
+                success: true,
+                tokens: 15,
+                fps: None,
+                drop_rate: None,
+            })
+        })));
+        let current = r2.run("core", &BenchmarkConfig::default()).unwrap();
+        r.set_baseline("core", baseline.clone());
+        r.results.write().insert("core".into(), current);
+        let c = r.compare("core").unwrap();
+        assert!(
+            c.regressions
+                .iter()
+                .any(|x| x.metric == "tokens" && x.violated),
+            "token 上升 50% 必须触发回归"
+        );
     }
 
     #[test]

@@ -125,9 +125,18 @@ impl PluginRuntime {
         if genome.signature != pexus_types::genome::Signature::Signed {
             return Err(PexusError::Contract("插件必须签名后才能安装".into()));
         }
-        if let Some(sig) = &genome.signature_value {
-            self.signer.verify(&genome, sig)?;
+        // [v0.17.0 High] 声明 signed 但省略 signature_value 时，旧实现整段跳过验签
+        // （YAML 只需写 `signature: signed` 即可安装任意未验签插件）。
+        // 缺失签名值必须按未签名处理：fail-closed。
+        let sig = genome.signature_value.as_deref().ok_or_else(|| {
+            PexusError::Contract("插件声明已签名但缺少签名值（signature_value）".into())
+        })?;
+        if sig.trim().is_empty() {
+            return Err(PexusError::Contract(
+                "插件签名值为空（signature_value）".into(),
+            ));
         }
+        self.signer.verify(&genome, sig)?;
         if self.genomes.read().contains_key(&genome.id) {
             return Err(PexusError::Conflict(format!("插件已安装: {}", genome.id)));
         }
@@ -355,6 +364,30 @@ mod tests {
         assert_eq!(rt.epoch().0, 1);
         rt.activate(&h.id).unwrap();
         assert_eq!(rt.active().len(), 1);
+    }
+
+    /// [v0.17.0 High] 只写 `signature: signed`、不给 signature_value 时，
+    /// 旧实现会整段跳过验签 → 任意未签名插件可被安装。
+    #[test]
+    fn signed_without_signature_value_is_rejected() {
+        let rt = PluginRuntime::new(Arc::new(DevSigner));
+        let mut g = signed_genome();
+        g.signature = pexus_types::genome::Signature::Signed;
+        g.signature_value = None;
+        assert!(
+            rt.install(g, Mode::Standard).is_err(),
+            "声明已签名但缺签名值必须拒绝（fail-closed）"
+        );
+    }
+
+    /// [v0.17.0 High] 空字符串签名值同样必须拒绝。
+    #[test]
+    fn empty_signature_value_is_rejected() {
+        let rt = PluginRuntime::new(Arc::new(DevSigner));
+        let mut g = signed_genome();
+        g.signature = pexus_types::genome::Signature::Signed;
+        g.signature_value = Some("   ".into());
+        assert!(rt.install(g, Mode::Standard).is_err());
     }
 
     #[test]

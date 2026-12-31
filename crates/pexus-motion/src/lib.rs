@@ -116,20 +116,45 @@ pub fn horizon_wave(time_s: f32, progress: f32) -> f32 {
 }
 
 /// 虚拟列表窗口计算：返回 [start, end)。
+///
+/// [v0.17.0 Medium] 旧实现对 f32 做 `as isize` 饱和转换后直接相加，
+/// 超大/NaN 输入会让 start 远超 total（返回 start > end，`end - start` 下溢），
+/// debug 下 `start + visible` 还可能 panic、release 下回绕。
+/// 现改为在 usize 域全程饱和并夹到 total。
 pub fn virtual_window(
     total: usize,
     scroll_top: f32,
     item_height: f32,
     viewport: f32,
 ) -> (usize, usize) {
-    if item_height <= 0.0 || total == 0 {
+    if total == 0 || !item_height.is_finite() || item_height <= 0.0 {
         return (0, 0);
     }
-    let overscan = 4.0;
-    let start = ((scroll_top / item_height) as isize - overscan as isize).max(0) as usize;
-    let visible = ((viewport / item_height).ceil() as usize) + (overscan as usize) * 2;
-    let end = (start + visible).min(total);
-    (start, end)
+    // 非有限滚动量：NaN 视为从头开始，+inf 视为滚到末尾。
+    let scroll = if scroll_top.is_finite() {
+        scroll_top.max(0.0)
+    } else if scroll_top.is_sign_negative() {
+        0.0
+    } else {
+        total as f32
+    };
+    // 非有限视口（例如 item_height 极小导致除法溢出为 inf）→ 取全量窗口。
+    let viewport = if viewport.is_finite() {
+        viewport.max(0.0)
+    } else if viewport.is_sign_negative() {
+        0.0
+    } else {
+        (total as f32) * item_height
+    };
+    let overscan = 4usize;
+    let first = (scroll / item_height).max(0.0) as usize;
+    let start = first.saturating_sub(overscan).min(total);
+    let visible = (viewport / item_height).ceil().max(0.0) as usize;
+    let end = start
+        .saturating_add(visible)
+        .saturating_add(overscan.saturating_mul(2))
+        .min(total);
+    (start, end.max(start))
 }
 
 /// 模式色彩（RGBA 打包为 u32，0xRRGGBBAA）。
@@ -247,6 +272,33 @@ mod tests {
         let (s, e) = virtual_window(1000, 500.0, 20.0, 100.0);
         assert!(s <= 25);
         assert!(e >= 30 && e <= 1000);
+    }
+
+    /// [v0.17.0 Medium] 超大/NaN/无限输入不得产生 start > end（`end - start` 下溢），
+    /// 也不得 panic 或回绕。WASM 导出的 px_virtual_window 接受任意 f32。
+    #[test]
+    fn virtual_window_is_total_and_ordered() {
+        let cases = [
+            (1000usize, 1e30f32, 20.0f32, 100.0f32),
+            (1000, -1e30, 20.0, 100.0),
+            (1000, f32::NAN, 20.0, 100.0),
+            (1000, f32::INFINITY, 20.0, 100.0),
+            (1000, f32::NEG_INFINITY, 20.0, 100.0),
+            (1000, 1e9, 1.0, 1e9),
+            (1000, 500.0, 20.0, f32::INFINITY),
+            (usize::MAX, 1e30, 1.0, 1e30),
+            (1000, 0.0, 0.0, 100.0),
+            (1000, 0.0, -5.0, 100.0),
+        ];
+        for (total, scroll, ih, vp) in cases {
+            let (s, e) = virtual_window(total, scroll, ih, vp);
+            assert!(
+                s <= e,
+                "start > end: ({s},{e}) for total={total} scroll={scroll} ih={ih} vp={vp}"
+            );
+            assert!(e <= total, "end 越界: {e} > {total}");
+            let _ = e - s; // 不得下溢
+        }
     }
 
     #[test]

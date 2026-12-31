@@ -82,6 +82,9 @@ pub trait HostAdapter: Send + Sync {
     fn loaded(&self) -> Vec<String>;
     fn last_used(&self, plugin_id: &str) -> Option<Instant>;
     fn sweep_idle(&self, secs: u64) -> Vec<String>;
+    /// [v0.17.0 Medium] 该宿主自己的空闲卸载阈值（来自 HostLimits）。
+    /// 旧实现由 CompatLayer 硬编码 60s，用户配置的 idle_unload_secs 被静默忽略。
+    fn idle_unload_secs(&self) -> u64;
     fn crash(&self, plugin_id: &str, reason: &str);
     fn crashed(&self) -> Vec<String>;
 }
@@ -202,6 +205,10 @@ impl HostAdapter for IsolatedJsHost {
 
     fn last_used(&self, plugin_id: &str) -> Option<Instant> {
         self.plugins.read().get(plugin_id).map(|(_, t)| *t)
+    }
+
+    fn idle_unload_secs(&self) -> u64 {
+        self.limits.idle_unload_secs
     }
 
     fn sweep_idle(&self, secs: u64) -> Vec<String> {
@@ -347,11 +354,16 @@ impl CompatLayer {
         Ok(serde_json::json!({"opaque": true, "api": api, "reason": reason}))
     }
 
-    /// 空闲卸载（默认 60s）。
+    /// 空闲卸载：阈值取各宿主自己的 `HostLimits.idle_unload_secs`。
+    /// 0 表示关闭空闲卸载（旧实现会把它当作"立即超时"把所有插件卸载）。
     pub fn sweep_idle(&self) -> usize {
         let mut total = 0;
         for adapter in self.adapters.read().values() {
-            total += adapter.sweep_idle(60).len();
+            let secs = adapter.idle_unload_secs();
+            if secs == 0 {
+                continue;
+            }
+            total += adapter.sweep_idle(secs).len();
         }
         total
     }
@@ -470,5 +482,33 @@ mod tests {
         // 后续调用明确返回「已崩溃」，仍不 panic。
         let r2 = host.invoke("p", "any.api", &serde_json::json!({}));
         assert!(r2.is_err());
+    }
+}
+
+#[cfg(test)]
+mod v017_tests {
+    use super::*;
+
+    fn mirror() -> Arc<pexus_mirror::Mirror> {
+        Arc::new(pexus_mirror::Mirror::new())
+    }
+
+    /// [v0.17.0 Medium] CompatLayer::sweep_idle 必须使用各宿主自己的
+    /// idle_unload_secs，而不是硬编码 60s；0 表示关闭空闲卸载。
+    #[test]
+    fn idle_unload_threshold_comes_from_host_limits() {
+        let mut limits = HostLimits::default();
+        limits.idle_unload_secs = 0;
+        let host = Arc::new(IsolatedJsHost::new(
+            MirrorSource::Opencode,
+            Arc::new(|_: &str, _: &serde_json::Value| Ok(serde_json::json!({}))),
+            limits,
+        ));
+        host.load("p1", "export default {}").unwrap();
+        let layer = CompatLayer::new(mirror());
+        layer.register(host.clone());
+        // 0 = 关闭空闲卸载：即便时刻已到也不得卸载。
+        assert_eq!(layer.sweep_idle(), 0);
+        assert_eq!(host.loaded(), vec!["p1".to_string()]);
     }
 }
